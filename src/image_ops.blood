@@ -81,8 +81,14 @@ pub fn Rgba.alpha(c: Rgba, a: u8) -> Rgba {
     Rgba { r: c.r, g: c.g, b: c.b, a }
 }
 
-/// ScreenGrab accent (warm red).
+/// ScreenGrab capture red (app icon dot, recording accents).
 pub fn color_accent() -> Rgba { Rgba { r: 255, g: 69, b: 58, a: 255 } }
+
+/// Filled accent blue for active tiles and the primary Copy button.
+pub fn color_primary() -> Rgba { Rgba { r: 37, g: 99, b: 235, a: 255 } }
+
+/// Deep red for error badges and toast borders (white text passes AA).
+pub fn color_danger() -> Rgba { Rgba { r: 179, g: 38, b: 30, a: 255 } }
 
 // ---------------------------------------------------------------------------
 // Bitmap

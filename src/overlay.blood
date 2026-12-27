@@ -59,7 +59,7 @@ fn size_label(r: Rect) -> str {
 }
 
 fn help_head_s(mut c: Canvas, x: f64, y: f64, text: str) needs { Cr } {
-    c.text(x, y, 11.0, text, color_white(), 0.45, true)
+    c.text(x, y, 11.0, text, color_white(), 0.64, true)
 }
 
 fn help_row_s(mut c: Canvas, x: f64, y: f64, key: str, desc: str) needs { Cr } {
@@ -74,16 +74,16 @@ fn draw_select_help(mut c: Canvas, wf: f64, hf: f64, ui: Rect) needs { Cr } {
     let x = ui.x.to_f64() + f64_max((ui.w.to_f64() - cw) / 2.0, 8.0)
     let y = ui.y.to_f64() + f64_max((ui.h.to_f64() - ch) / 2.0, 8.0)
     c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.55)
-    c.fill_round_rect(x + 2.0, y + 8.0, cw, ch, 18.0, color_black(), 0.30)
-    c.fill_round_rect(x, y, cw, ch, 16.0, color_ink(), 0.988)
-    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 16.0, 1.0, color_white(), 0.14)
+    c.fill_round_rect(x, y + 6.0, cw, ch, 14.0, color_black(), 0.34)
+    c.fill_round_rect(x, y, cw, ch, 14.0, color_ink(), 0.988)
+    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 13.5, 1.0, color_white(), 0.14)
     c.text(x + 28.0, y + 42.0, 19.0, "Selection shortcuts", color_white(), 0.97, true)
     let kx = x + 32.0
-    help_head_s(mut c, kx, y + 76.0, "MOUSE")
-    help_row_s(mut c, kx, y + 100.0, "Drag", "Select an area — release opens the editor")
+    help_head_s(mut c, kx, y + 76.0, "Mouse")
+    help_row_s(mut c, kx, y + 100.0, "Drag", "Select an area, release to open the editor")
     help_row_s(mut c, kx, y + 123.0, "Click a window", "Capture that window right away")
     help_row_s(mut c, kx, y + 146.0, "Hover a window", "Highlight it (Enter captures it)")
-    help_head_s(mut c, kx, y + 180.0, "KEYBOARD")
+    help_head_s(mut c, kx, y + 180.0, "Keyboard")
     help_row_s(mut c, kx, y + 204.0, "Tab", "Toggle area / window mode")
     help_row_s(mut c, kx, y + 227.0, "Enter", "Capture the hovered window")
     help_row_s(mut c, kx, y + 250.0, "F", "Capture the whole screen immediately")
@@ -183,7 +183,7 @@ fn render_select(
     if !v.help {
         let hint = if v.mode is .Window { hint_window } else { hint_area }
         hint_pill(mut c, hint, v.ui)
-        let chip = if v.mode is .Window { "WINDOW" } else { "AREA" }
+        let chip = if v.mode is .Window { "Window" } else { "Area" }
         let cw = c.text_width(11.0, chip, true) + 20.0
         let cx = v.ui.x.to_f64() + 14.0
         let cy = v.ui.y.to_f64() + 14.0
@@ -410,9 +410,9 @@ pub fn countdown(screen: Screen, seconds: u64) -> bool needs { X11, Cr, std.Unsa
             let hf = ws.canvas.h.to_f64()
             ws.canvas.clear(color_ink(), 1.0)
             ws.canvas.stroke_round_rect(0.75, 0.75, wf - 1.5, hf - 1.5, 20.0, 1.5, color_white(), 0.16)
-            ws.canvas.text_mid_centered(wf / 2.0, 42.0, 13.0, "CAPTURING IN", color_white(), 0.66, true)
+            ws.canvas.text_mid_centered(wf / 2.0, 42.0, 13.0, "Capturing in", color_white(), 0.70, true)
             ws.canvas.text_mid_centered(wf / 2.0, 122.0, 96.0, std.text.show(remaining), color_white(), 1.0, true)
-            ws.canvas.text_mid_centered(wf / 2.0, 204.0, 13.0, "Press Esc to cancel", color_white(), 0.62, false)
+            ws.canvas.text_mid_centered(wf / 2.0, 204.0, 13.0, "Press Esc to cancel", color_white(), 0.66, false)
             ws.present()
             dirty = false
         }

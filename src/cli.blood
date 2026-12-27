@@ -38,7 +38,7 @@ pub fn version_text() -> str {
 
 pub fn usage_text() -> str {
 """
-ScreenGrab — native screenshot & annotation tool for Linux (X11)
+ScreenGrab: native screenshot and annotation tool for Linux (X11)
 
 USAGE
   screengrab [area] [options]     Select a region or click a window, then annotate
@@ -65,7 +65,7 @@ CAPTURE OPTIONS
       --duration N               record: seconds to record (default: until Ctrl+C)
 
 SELECTION OVERLAY
-  Drag                         Select an area — releasing opens the editor at once
+  Drag                         Select an area; releasing opens the editor at once
   Click a window               Capture that window right away (Enter uses hovered window)
   Tab                          Toggle area / window mode
   F                            Capture the whole screen immediately
@@ -91,7 +91,7 @@ EDITOR SHORTCUTS
   [ / ]  stroke or text size     1-8  colour
   Shift while dragging           Square / circle / 45 degree line snap
   Right-click                    Drop draft (or cancel when idle)
-  Typing: Enter commits · Esc discards · Backspace deletes a character
+  Typing: Enter commits, Esc discards, Backspace deletes a character
 
 OUTPUT
   Saved PNGs go to $$SCREENGRAB_DIR, else $$XDG_PICTURES_DIR/Screenshots,

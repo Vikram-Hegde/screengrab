@@ -67,7 +67,7 @@ Keep the server depth at 24-bit TrueColor (32bpp); 16-bit/30-bit layouts fail wi
 
 The desktop hotkey `Super+Shift+X` typically runs `screengrab area`.
 
-- **Selection overlay:** drag an area — releasing the drag opens the editor immediately (no Enter needed); click a window to capture it at once; `Enter` captures the hovered window; `Tab` toggles area/window mode; `F` captures the full screen immediately; `?`/`F1` shows help; `Esc` or right-click cancels.
+- **Selection overlay:** drag an area; releasing the drag opens the editor immediately (no Enter needed); click a window to capture it at once; `Enter` captures the hovered window; `Tab` toggles area/window mode; `F` captures the full screen immediately; `?`/`F1` shows help; `Esc` or right-click cancels.
 - **Editor:** `V` Select, `A` Arrow, `L` Line, `R` Rect, `O` Ellipse, `P` Pencil, `M` Marker, `T` Text, `N` Number, `B` Censor; `1`–`8` colours, `[`/`]` stroke/text size; hold `Shift` to constrain shapes/lines; `Tab`/`Shift+Tab` cycle tools.
 - **Editor output/undo:** `Enter`/`Ctrl+C`/`C` copy and close, `Ctrl+S`/`S` save and close, `Ctrl+P` pin and close, `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y` undo/redo, `?`/`F1` shortcut card, `Esc` deselects an annotation else cancels. Select (`V`) moves/resizes annotations and the capture area; `Delete`/`Backspace` deletes a selected annotation.
 - **Pins:** left-drag moves a pin; right/middle-click or `Esc` closes it.
@@ -89,11 +89,11 @@ Default filenames are `Screenshot_YYYY-MM-DD_HH-MM-SS.png` and `Recording_YYYY-M
 ## Exit codes and gotchas
 
 - `0` success (also cancelling the selection overlay or editor); `1` runtime failure (unreachable/missing `DISPLAY`, capture/encode/save/copy/ffmpeg error); `2` usage error (unknown option, malformed `--region`, GIF without `--duration`, no previous region, `pin` with no saved capture); `130` delay countdown cancelled.
-- Explicit `--save PATH` overwrites the target; default timestamped saves auto-unique. `--stdout` writes only raw PNG bytes to stdout — keep stdout clean and parse status from stderr.
+- Explicit `--save PATH` overwrites the target; default timestamped saves auto-unique. `--stdout` writes only raw PNG bytes to stdout; keep stdout clean and parse status from stderr.
 - `--region` is honored by `area`, `window`, and `record`; `full` and `last` ignore it. Use `area --region ...` for fixed-rectangle captures.
 - `last` needs a prior **interactive** selection; an `area --region` capture does not update `last-region`. Pass the same explicit region in scripts instead.
 - Notifications default on: native via `gdbus`/`notify-send`, with an in-app fallback card that holds the process ~1.7 s when no notification service exists; `--no-notify` skips them and `--stdout` suppresses them.
-- Clipboard copy uses `xclip`; if missing the command exits `1` with `copy failed — is xclip installed and DISPLAY set?`.
+- Clipboard copy uses `xclip`; if missing the command exits `1` with `copy failed. Is xclip installed and DISPLAY set?`.
 - `record --region` requires a non-empty region; empty/out-of-screen regions fail with a clean error. Do not combine `--stdout` with `record`.
 
 ## Verify, and when not to use

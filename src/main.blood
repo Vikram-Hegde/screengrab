@@ -175,7 +175,7 @@ fn capture_flow(screen: Screen, full: Rect, opts: Options) -> u8 needs { X11, Cr
     }
     if opts.cmd is .Last {
         let .Some(prev) = load_last_region() else {
-            err("screengrab: no previous region yet — select an area once first")
+            err("screengrab: no previous region yet. Select an area once first.")
             return 2u8
         }
         let area = prev.intersect(full)
@@ -284,7 +284,7 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
             }
             let saved = try { save_png(path, png, w, h)? } catch {
                 std.sys.IoError { .. } => {
-                    err("screengrab: save failed — check folder permissions: $path")
+                    err("screengrab: save failed. Check folder permissions: $path")
                     return 1u8
                 },
             }
@@ -296,7 +296,7 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
                 note(stream, "Copied to clipboard (${w} × ${h})\n")
                 copied = true
             } else {
-                err("screengrab: copy failed — is xclip installed and DISPLAY set?")
+                err("screengrab: copy failed. Is xclip installed and DISPLAY set?")
                 rc = 1u8
             }
         }

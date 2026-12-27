@@ -1,0 +1,80 @@
+/// Phosphor Icons (https://phosphoricons.com, MIT) drawing helpers.
+/// Geometry lives in icon_data.blood as pre-flattened Cairo path opcodes.
+namespace screengrab
+
+@derive(Copy, Eq)
+pub enum Icon {
+    Cursor
+    ArrowUpRight
+    LineSegment
+    Rectangle
+    Circle
+    PencilSimple
+    Highlighter
+    TextT
+    NumberCircleOne
+    Checkerboard
+    Undo
+    Redo
+    Copy
+    DownloadSimple
+    PushPin
+    Check
+    X
+}
+
+/// Draws a Phosphor icon centred at (cx, cy), scaled so its 256x256 viewBox
+/// occupies `size` pixels, filled with `col` at `alpha`.
+pub fn draw_icon(mut c: Canvas, icon: Icon, cx: f64, cy: f64, size: f64, col: Rgba, alpha: f64) needs { Cr } {
+    match icon {
+        .Cursor => draw_icon_ops(mut c, ICON_CURSOR, cx, cy, size, col, alpha),
+        .ArrowUpRight => draw_icon_ops(mut c, ICON_ARROW_UP_RIGHT, cx, cy, size, col, alpha),
+        .LineSegment => draw_icon_ops(mut c, ICON_LINE_SEGMENT, cx, cy, size, col, alpha),
+        .Rectangle => draw_icon_ops(mut c, ICON_RECTANGLE, cx, cy, size, col, alpha),
+        .Circle => draw_icon_ops(mut c, ICON_CIRCLE, cx, cy, size, col, alpha),
+        .PencilSimple => draw_icon_ops(mut c, ICON_PENCIL_SIMPLE, cx, cy, size, col, alpha),
+        .Highlighter => draw_icon_ops(mut c, ICON_HIGHLIGHTER, cx, cy, size, col, alpha),
+        .TextT => draw_icon_ops(mut c, ICON_TEXT_T, cx, cy, size, col, alpha),
+        .NumberCircleOne => draw_icon_ops(mut c, ICON_NUMBER_CIRCLE_ONE, cx, cy, size, col, alpha),
+        .Checkerboard => draw_icon_ops(mut c, ICON_CHECKERBOARD, cx, cy, size, col, alpha),
+        .Undo => draw_icon_ops(mut c, ICON_ARROW_U_UP_LEFT, cx, cy, size, col, alpha),
+        .Redo => draw_icon_ops(mut c, ICON_ARROW_U_UP_RIGHT, cx, cy, size, col, alpha),
+        .Copy => draw_icon_ops(mut c, ICON_COPY, cx, cy, size, col, alpha),
+        .DownloadSimple => draw_icon_ops(mut c, ICON_DOWNLOAD_SIMPLE, cx, cy, size, col, alpha),
+        .PushPin => draw_icon_ops(mut c, ICON_PUSH_PIN, cx, cy, size, col, alpha),
+        .Check => draw_icon_ops(mut c, ICON_CHECK, cx, cy, size, col, alpha),
+        .X => draw_icon_ops(mut c, ICON_X, cx, cy, size, col, alpha),
+    }
+}
+
+priv fn draw_icon_ops(mut c: Canvas, ops: [f64], cx: f64, cy: f64, size: f64, col: Rgba, alpha: f64) needs { Cr } {
+    let sc = size / 256.0
+    let ox = cx - size / 2.0
+    let oy = cy - size / 2.0
+    Cr.new_path(c.cr)
+    let i = 0u64
+    let n = ops.len()
+    while i < n {
+        let op = ops[i].to_u64()
+        if op == 0u64 && i + 2u64 < n {
+            Cr.move_to(c.cr, ox + ops[i + 1u64] * sc, oy + ops[i + 2u64] * sc)
+            i += 3u64
+        } else if op == 1u64 && i + 2u64 < n {
+            Cr.line_to(c.cr, ox + ops[i + 1u64] * sc, oy + ops[i + 2u64] * sc)
+            i += 3u64
+        } else if op == 2u64 && i + 6u64 < n {
+            Cr.curve_to(c.cr,
+                ox + ops[i + 1u64] * sc, oy + ops[i + 2u64] * sc,
+                ox + ops[i + 3u64] * sc, oy + ops[i + 4u64] * sc,
+                ox + ops[i + 5u64] * sc, oy + ops[i + 6u64] * sc)
+            i += 7u64
+        } else if op == 3u64 {
+            Cr.close_path(c.cr)
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, alpha)
+    Cr.fill(c.cr)
+}

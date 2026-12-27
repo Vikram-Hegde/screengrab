@@ -912,3 +912,27 @@ test "drag selection slight overshoot snaps back onto the monitor" {
     let s5 = snap_selection_to_monitors(small, mons)
     assert s5.x == 50 && s5.y == 60 && s5.w == 400 && s5.h == 300
 }
+
+test "Phosphor icons fill pixels on a canvas" {
+    provide { Cr } {
+        let icons: [Icon; 17] = [
+            .Cursor, .ArrowUpRight, .LineSegment, .Rectangle, .Circle, .PencilSimple,
+            .Highlighter, .TextT, .NumberCircleOne, .Checkerboard, .Undo, .Redo,
+            .Copy, .DownloadSimple, .PushPin, .Check, .X,
+        ]
+        for icon in icons {
+            let c = Canvas.new(40, 40)
+            c.clear(color_ink(), 1.0)
+            draw_icon(mut c, icon, 20.0, 20.0, 28.0, color_white(), 1.0)
+            let b = c.into_bitmap()
+            let lit = 0u64
+            for y in 0..40u64 {
+                for x in 0..40u64 {
+                    let px = b.get_pixel(x.to_i64(), y.to_i64())
+                    if px.r > 180u8 { lit += 1u64 }
+                }
+            }
+            assert lit > 20u64 && lit < 1400u64
+        }
+    }
+}

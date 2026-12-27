@@ -729,7 +729,7 @@ fn do_copy(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sy
     if copy_png(png) {
         return .Some(EditorResult.Copied { w, h })
     }
-    toast(mut e, "Copy failed — is xclip installed and DISPLAY set?")
+    toast(mut e, "Copy failed. Is xclip installed and DISPLAY set?")
     .None
 }
 
@@ -748,7 +748,7 @@ fn do_save(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sy
         save_png(path, png, w, h)?
     } catch {
         std.sys.IoError { .. } => {
-            toast(mut e, "Save failed — check folder permissions")
+            toast(mut e, "Save failed. Check folder permissions.")
             return .None
         },
     }
@@ -798,132 +798,41 @@ fn trigger(mut e: Editor, btn: EditorButton) -> Option<EditorResult> needs { Cr,
 // ---------------------------------------------------------------------------
 
 fn draw_icon_tool(mut c: Canvas, t: Tool, cx: f64, cy: f64, col: Rgba, a: f64) needs { Cr } {
-    match t {
-        .Select => {
-            Cr.new_path(c.cr)
-            Cr.move_to(c.cr, cx - 6.0, cy - 9.0)
-            Cr.line_to(c.cr, cx - 6.0, cy + 7.2)
-            Cr.line_to(c.cr, cx - 1.6, cy + 3.2)
-            Cr.line_to(c.cr, cx + 1.4, cy + 9.4)
-            Cr.line_to(c.cr, cx + 4.0, cy + 8.2)
-            Cr.line_to(c.cr, cx + 1.0, cy + 2.2)
-            Cr.line_to(c.cr, cx + 6.0, cy + 2.2)
-            Cr.close_path(c.cr)
-            Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, a)
-            Cr.fill(c.cr)
-        },
-        .Arrow => c.arrow(cx - 8.0, cy + 8.0, cx + 8.0, cy - 8.0, 2.3, col, a, false),
-        .Line => c.line(cx - 8.0, cy + 8.0, cx + 8.0, cy - 8.0, 2.2, col, a),
-        .Rect => c.stroke_round_rect(cx - 8.0, cy - 7.0, 16.0, 14.0, 2.5, 2.0, col, a),
-        .Ellipse => c.ellipse_stroke(cx, cy, 8.5, 6.5, 2.0, col, a),
-        .Pencil => {
-            c.line(cx - 8.0, cy + 7.0, cx - 3.0, cy + 1.0, 2.0, col, a)
-            c.line(cx - 3.0, cy + 1.0, cx + 1.5, cy + 4.5, 2.0, col, a)
-            c.line(cx + 1.5, cy + 4.5, cx + 8.0, cy - 7.0, 2.0, col, a)
-        },
-        .Marker => {
-            c.line(cx - 7.0, cy + 6.0, cx + 7.0, cy - 6.0, 7.0, col, a * 0.42)
-            c.line(cx - 7.0, cy + 6.0, cx + 7.0, cy - 6.0, 1.8, col, a)
-        },
-        .Text => c.text_mid_centered(cx, cy, 19.0, "T", col, a, true),
-        .Number => {
-            c.circle(cx, cy, 9.5, col, a)
-            c.text_mid_centered(cx, cy, 12.5, "1", color_ink(), 1.0, true)
-        },
-        .Censor => {
-            let alphas: [f64; 9] = [1.0, 0.45, 0.85, 0.5, 1.0, 0.4, 0.8, 0.45, 0.95]
-            let k: u64 = 0
-            while k < 9u64 {
-                let col_i = k % 3u64
-                let row_i = k / 3u64
-                c.fill_round_rect(cx - 8.5 + col_i.to_f64() * 6.0, cy - 8.5 + row_i.to_f64() * 6.0, 5.0, 5.0, 1.0, col, a * alphas[k])
-                k += 1u64
-            }
-        },
+    let icon: Icon = match t {
+        .Select => .Cursor,
+        .Arrow => .ArrowUpRight,
+        .Line => .LineSegment,
+        .Rect => .Rectangle,
+        .Ellipse => .Circle,
+        .Pencil => .PencilSimple,
+        .Marker => .Highlighter,
+        .Text => .TextT,
+        .Number => .NumberCircleOne,
+        .Censor => .Checkerboard,
     }
+    draw_icon(mut c, icon, cx, cy, 24.0, col, a)
 }
 
-fn icon_undo(mut c: Canvas, cx: f64, cy: f64, col: Rgba, a: f64, enabled: bool) needs { Cr } {
-    let al = if enabled { a } else { a * 0.32 }
-    Cr.save(c.cr)
-    Cr.new_path(c.cr)
-    Cr.arc(c.cr, cx + 1.0, cy + 1.0, 7.0, -PI / 2.0, PI / 2.0)
-    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, al)
-    Cr.set_line_width(c.cr, 2.0)
-    Cr.set_line_cap(c.cr, CAP_ROUND)
-    Cr.stroke(c.cr)
-    Cr.restore(c.cr)
-    c.line(cx + 1.0, cy - 6.0, cx - 7.0, cy - 6.0, 2.0, col, al)
-    c.line(cx - 7.0, cy - 6.0, cx - 2.5, cy - 10.2, 2.0, col, al)
-    c.line(cx - 7.0, cy - 6.0, cx - 2.5, cy - 1.8, 2.0, col, al)
-}
-
-fn icon_redo(mut c: Canvas, cx: f64, cy: f64, col: Rgba, a: f64, enabled: bool) needs { Cr } {
-    let al = if enabled { a } else { a * 0.32 }
-    Cr.save(c.cr)
-    Cr.new_path(c.cr)
-    Cr.arc(c.cr, cx - 1.0, cy + 1.0, 7.0, -PI * 1.5, -PI * 0.5)
-    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, al)
-    Cr.set_line_width(c.cr, 2.0)
-    Cr.set_line_cap(c.cr, CAP_ROUND)
-    Cr.stroke(c.cr)
-    Cr.restore(c.cr)
-    c.line(cx - 1.0, cy - 6.0, cx + 7.0, cy - 6.0, 2.0, col, al)
-    c.line(cx + 7.0, cy - 6.0, cx + 2.5, cy - 10.2, 2.0, col, al)
-    c.line(cx + 7.0, cy - 6.0, cx + 2.5, cy - 1.8, 2.0, col, al)
-}
-
-priv fn draw_action_icon(mut c: Canvas, kind: i32, x: f64, cy: f64, col: Rgba, alpha: f64) needs { Cr } {
-    if kind == 1 {
-        // Copy: two overlapping documents.
-        c.stroke_round_rect(x + 3.2, cy - 4.4, 7.0, 8.4, 2.0, 1.3, col, alpha * 0.7)
-        c.fill_round_rect(x + 2.0, cy - 3.3, 8.2, 9.2, 2.2, col, alpha * 0.16)
-        c.stroke_round_rect(x + 2.0, cy - 3.3, 8.2, 9.2, 2.2, 1.35, col, alpha)
-    } else if kind == 2 {
-        // Save: download arrow into a tray.
-        c.line(x + 6.0, cy - 6.2, x + 6.0, cy + 1.2, 1.5, col, alpha)
-        c.line(x + 6.0, cy + 1.2, x + 3.0, cy - 1.5, 1.5, col, alpha)
-        c.line(x + 6.0, cy + 1.2, x + 9.0, cy - 1.5, 1.5, col, alpha)
-        c.line(x + 1.4, cy + 4.8, x + 10.6, cy + 4.8, 1.6, col, alpha * 0.9)
-        c.line(x + 1.4, cy + 4.8, x + 1.4, cy + 2.9, 1.6, col, alpha * 0.9)
-        c.line(x + 10.6, cy + 4.8, x + 10.6, cy + 2.9, 1.6, col, alpha * 0.9)
-    } else if kind == 3 {
-        // Pin: round-headed pushpin with stem.
-        c.ring(x + 6.0, cy - 2.3, 3.3, 1.45, col, alpha)
-        c.line(x + 6.0, cy + 1.0, x + 6.0, cy + 5.8, 1.55, col, alpha)
-        c.line(x + 3.6, cy + 5.8, x + 8.4, cy + 5.8, 1.45, col, alpha * 0.9)
-    }
-}
-
-priv fn draw_action(mut c: Canvas, it: ToolbarItem, label: str, kind: i32, hovered: bool, pressed: bool) needs { Cr } {
-    let r = 11.0
+priv fn draw_action(mut c: Canvas, it: ToolbarItem, label: str, icon: Icon, primary: bool, hovered: bool, pressed: bool) needs { Cr } {
+    let r = 10.0
     let cy = it.y + it.h / 2.0
-    let primary = kind == 1
     if primary {
-        // Soft accent glow, vertical blue gradient, inner top highlight.
-        c.fill_round_rect(it.x - 1.5, it.y - 1.0, it.w + 3.0, it.h + 3.0, r + 2.0, color_blue(), 0.22)
-        let top = Rgba { r: 86, g: 159, b: 255, a: 255 }
-        let bot = Rgba { r: 23, g: 103, b: 240, a: 255 }
-        c.fill_round_vgrad(it.x, it.y, it.w, it.h, r, top, 1.0, bot, 1.0)
-        if hovered { c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_white(), 0.12) }
+        c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_primary(), 1.0)
         if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_black(), 0.16) }
-        c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, r - 0.75, 1.0, color_white(), 0.26)
-        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), 0.10)
+        else if hovered { c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_white(), 0.10) }
+        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), 0.18)
     } else {
-        // Frosted neutral pill: white-to-transparent vertical gradient + rim.
-        let top_a = if pressed { 0.06 } else if hovered { 0.18 } else { 0.12 }
-        let bot_a = if pressed { 0.03 } else if hovered { 0.12 } else { 0.06 }
-        c.fill_round_vgrad(it.x, it.y, it.w, it.h, r, color_white(), top_a, color_white(), bot_a)
-        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), if hovered { 0.25 } else { 0.16 })
-        c.stroke_round_rect(it.x + 1.25, it.y + 1.25, it.w - 2.5, it.h - 2.5, r - 1.25, 1.0, color_white(), if hovered { 0.09 } else { 0.05 })
+        let fill_a = if pressed { 0.05 } else if hovered { 0.13 } else { 0.08 }
+        c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_white(), fill_a)
+        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), if hovered { 0.22 } else { 0.13 })
     }
-    let alpha_text = if primary { 0.99 } else if pressed { 0.84 } else { 0.95 }
+    let alpha_text = if primary { 0.98 } else if pressed { 0.86 } else { 0.95 }
     let label_w = c.text_width(13.0, label, true)
-    let iw = 12.0
+    let iw = 18.0
     let gap = 6.0
     let content = iw + gap + label_w
     let sx = it.x + (it.w - content) / 2.0
-    draw_action_icon(mut c, kind, sx, cy, color_white(), alpha_text)
+    draw_icon(mut c, icon, sx + iw / 2.0, cy, iw, color_white(), alpha_text)
     c.text_mid(sx + iw + gap, cy, 13.0, label, color_white(), alpha_text, true)
 }
 
@@ -932,36 +841,28 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     let ty = e.toolbar.y
     let tw = e.toolbar.w
     let th = e.toolbar.h
-    let rad = 22.0
+    let rad = 18.0
 
-    // Layered elevation shadow.
-    c.fill_round_rect(tx - 3.0, ty + 2.0, tw + 6.0, th + 6.0, rad + 4.0, color_black(), 0.10)
-    c.fill_round_rect(tx + 1.0, ty + 9.0, tw - 2.0, th, rad + 1.0, color_black(), 0.24)
-    c.fill_round_rect(tx, ty + 4.0, tw, th, rad, color_black(), 0.30)
+    // One elevation shadow: the toolbar floats over unknown screenshot content.
+    c.fill_round_rect(tx, ty + 6.0, tw, th, rad, color_black(), 0.30)
+    c.fill_round_rect(tx - 1.0, ty + 1.0, tw + 2.0, th + 1.0, rad + 1.0, color_black(), 0.10)
 
-    // Frosted-glass panel: dark vertical gradient, clipped top gloss, rim light.
-    let glass_top = Rgba { r: 40, g: 43, b: 54, a: 255 }
-    let glass_bot = Rgba { r: 18, g: 19, b: 24, a: 255 }
-    c.fill_round_vgrad(tx, ty, tw, th, rad, glass_top, 0.985, glass_bot, 0.985)
-    c.save()
-    c.clip_round_rect(tx, ty, tw, th, rad)
-    c.fill_round_vgrad(tx, ty, tw, 42.0, 0.0, color_white(), 0.085, color_white(), 0.0)
-    c.restore()
-    c.stroke_round_rect(tx + 0.75, ty + 0.75, tw - 1.5, th - 1.5, rad - 0.75, 1.5, color_white(), 0.11)
-    c.line(tx + rad, ty + 1.25, tx + tw - rad, ty + 1.25, 1.0, color_white(), 0.16)
+    // Dark graphite panel, a faint top-to-bottom shift, crisp hairline rim.
+    let panel_top = Rgba { r: 34, g: 36, b: 44, a: 255 }
+    let panel_bot = Rgba { r: 22, g: 23, b: 29, a: 255 }
+    c.fill_round_vgrad(tx, ty, tw, th, rad, panel_top, 0.98, panel_bot, 0.98)
+    c.stroke_round_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, rad - 0.5, 1.0, color_white(), 0.10)
+    c.line(tx + rad, ty + 1.0, tx + tw - rad, ty + 1.0, 1.0, color_white(), 0.14)
 
-    // Inset wells grouping the colour swatches and the stroke-size presets.
-    c.fill_round_rect(tx + 9.0, ty + 51.5, 232.0, 31.0, 15.5, color_black(), 0.30)
-    c.stroke_round_rect(tx + 9.5, ty + 52.0, 231.0, 30.0, 15.0, 1.0, color_white(), 0.055)
-    c.fill_round_rect(tx + 250.0, ty + 51.5, 116.0, 31.0, 15.5, color_black(), 0.30)
-    c.stroke_round_rect(tx + 250.5, ty + 52.0, 115.0, 30.0, 15.0, 1.0, color_white(), 0.055)
+    // Recessed wells group the colour swatches and the stroke-size presets.
+    c.fill_round_rect(tx + 9.0, ty + 51.5, 232.0, 31.0, 12.0, color_black(), 0.24)
+    c.stroke_round_rect(tx + 9.5, ty + 52.0, 231.0, 30.0, 11.5, 1.0, color_white(), 0.06)
+    c.fill_round_rect(tx + 250.0, ty + 51.5, 116.0, 31.0, 12.0, color_black(), 0.24)
+    c.stroke_round_rect(tx + 250.5, ty + 52.0, 115.0, 30.0, 11.5, 1.0, color_white(), 0.06)
 
-    // Soft row separators.
-    c.line(tx + 416.5, ty + 19.0, tx + 416.5, ty + 43.0, 1.0, color_white(), 0.09)
-    c.line(tx + 511.5, ty + 19.0, tx + 511.5, ty + 43.0, 1.0, color_white(), 0.09)
-
-    let accent_top = Rgba { r: 92, g: 162, b: 255, a: 255 }
-    let accent_bot = Rgba { r: 23, g: 105, b: 240, a: 255 }
+    // Quiet row separators.
+    c.line(tx + 416.5, ty + 19.0, tx + 416.5, ty + 43.0, 1.0, color_white(), 0.08)
+    c.line(tx + 511.5, ty + 19.0, tx + 511.5, ty + 43.0, 1.0, color_white(), 0.08)
 
     for it in e.toolbar.items {
         let hovered = match e.hover { .Some(h) => h.same(it.id), .None => false }
@@ -972,18 +873,16 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
                 let cx = it.x + it.w / 2.0
                 let cy = it.y + it.h / 2.0
                 if selected {
-                    c.fill_round_rect(it.x - 2.0, it.y - 1.5, it.w + 4.0, it.h + 4.0, 12.5, color_blue(), 0.24)
-                    c.fill_round_vgrad(it.x, it.y, it.w, it.h, 10.5, accent_top, 1.0, accent_bot, 1.0)
-                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_black(), 0.14) }
-                    c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, 9.8, 1.0, color_white(), 0.26)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_primary(), 1.0)
+                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_black(), 0.14) }
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.18)
                 } else if pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
                 } else if hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
-                let a = if selected { 0.99 } else if hovered { 0.96 } else { 0.76 }
+                let a = if selected { 1.0 } else if hovered { 0.95 } else { 0.82 }
                 draw_icon_tool(mut c, t, cx, cy, color_white(), a)
             },
             .Undo => {
@@ -991,58 +890,56 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
                 let cx = it.x + it.w / 2.0
                 let cy = it.y + it.h / 2.0
                 if enabled && pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
                 } else if enabled && hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
-                icon_undo(mut c, cx, cy, color_white(), 0.86, enabled)
+                draw_icon(mut c, .Undo, cx, cy, 22.0, color_white(), if enabled { 0.82 } else { 0.26 })
             },
             .Redo => {
                 let enabled = e.redo.len() > 0
                 let cx = it.x + it.w / 2.0
                 let cy = it.y + it.h / 2.0
                 if enabled && pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
                 } else if enabled && hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
-                icon_redo(mut c, cx, cy, color_white(), 0.86, enabled)
+                draw_icon(mut c, .Redo, cx, cy, 22.0, color_white(), if enabled { 0.82 } else { 0.26 })
             },
-            .Copy => draw_action(mut c, it, "Copy", 1, hovered, pressed),
-            .Save => draw_action(mut c, it, "Save", 2, hovered, pressed),
-            .Pin => draw_action(mut c, it, "Pin", 3, hovered, pressed),
+            .Copy => draw_action(mut c, it, "Copy", .Copy, true, hovered, pressed),
+            .Save => draw_action(mut c, it, "Save", .DownloadSimple, false, hovered, pressed),
+            .Pin => draw_action(mut c, it, "Pin", .PushPin, false, hovered, pressed),
             .Color(i) => {
                 let cx = it.x + it.w / 2.0
                 let cy = it.y + it.h / 2.0
                 let selected = e.color_idx == i
                 if selected {
-                    c.ring(cx, cy, 12.6, 1.0, color_white(), 0.16)
-                    c.ring(cx, cy, 11.0, 2.2, color_white(), 0.98)
+                    c.ring(cx, cy, 11.2, 2.2, color_white(), 0.98)
                 } else if hovered {
-                    c.ring(cx, cy, 11.0, 1.5, color_white(), 0.42)
+                    c.ring(cx, cy, 11.2, 1.5, color_white(), 0.38)
                 }
-                c.circle(cx + 0.4, cy + 0.9, 8.6, color_black(), 0.38)
+                c.circle(cx + 0.3, cy + 0.8, 8.5, color_black(), 0.32)
                 c.circle(cx, cy, 8.2, palette_color(i), 1.0)
-                c.ring(cx, cy, 8.7, 1.0, color_black(), 0.30)
-                // Subtle sheen ring for a tactile chip look.
-                c.ring(cx, cy, 6.1, 1.5, color_white(), 0.10)
+                c.ring(cx, cy, 8.6, 1.0, color_black(), 0.28)
             },
             .Size(i) => {
                 let cx = it.x + it.w / 2.0
                 let cy = it.y + it.h / 2.0
                 let selected = e.size_idx == i
                 if selected {
-                    c.fill_round_rect(it.x - 1.0, it.y - 1.0, it.w + 2.0, it.h + 2.0, 13.0, color_blue(), 0.24)
-                    c.fill_round_vgrad(it.x, it.y, it.w, it.h, 11.5, accent_top, 1.0, accent_bot, 1.0)
-                    c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, 10.8, 1.0, color_white(), 0.24)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_primary(), 1.0)
+                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_black(), 0.14) }
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 8.5, 1.0, color_white(), 0.18)
                 } else if pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 11.5, color_white(), 0.15)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_white(), 0.14)
                 } else if hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 11.5, color_white(), 0.085)
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_white(), 0.07)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 8.5, 1.0, color_white(), 0.09)
                 }
-                c.circle(cx, cy, 3.0 + i.to_f64() * 2.0, color_white(), if selected { 1.0 } else if hovered { 0.94 } else { 0.80 })
+                c.circle(cx, cy, 3.0 + i.to_f64() * 2.0, color_white(), if selected { 1.0 } else if hovered { 0.92 } else { 0.80 })
             },
         }
     }
@@ -1054,19 +951,19 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     let cy = ty + 67.0
     let name_s = e.tool.name()
     let name_w = c.text_width(12.0, name_s, true)
-    c.text_mid(tip_x, cy, 12.0, name_s, color_white(), 0.90, true)
+    c.text_mid(tip_x, cy, 12.0, name_s, color_white(), 0.94, true)
     let kx = tip_x + name_w + 7.0
     let kw = 18.0
     c.fill_round_rect(kx, cy - 9.0, kw, 18.0, 5.0, color_white(), 0.075)
     c.stroke_round_rect(kx + 0.5, cy - 8.5, kw - 1.0, 17.0, 5.0, 1.0, color_white(), 0.14)
     c.text_mid_centered(kx + kw / 2.0, cy, 10.5, e.tool.shortcut(), color_white(), 0.74, true)
     let desc = tool_tip(e.tool)
-    c.text_mid(kx + kw + 8.0, cy, 12.0, desc, color_white(), 0.56, false)
+    c.text_mid(kx + kw + 8.0, cy, 12.0, desc, color_white(), 0.62, false)
     c.restore()
 }
 
 fn help_head_e(mut c: Canvas, x: f64, y: f64, text: str) needs { Cr } {
-    c.text(x, y, 11.0, text, color_white(), 0.45, true)
+    c.text(x, y, 11.0, text, color_white(), 0.64, true)
 }
 
 fn help_row_e(mut c: Canvas, x: f64, y: f64, key: str, desc: str) needs { Cr } {
@@ -1081,29 +978,29 @@ fn draw_editor_help(mut c: Canvas, wf: f64, hf: f64) needs { Cr } {
     let x = (wf - cw) / 2.0
     let y = (hf - ch) / 2.0
     c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.6)
-    c.fill_round_rect(x + 2.0, y + 8.0, cw, ch, 18.0, color_black(), 0.30)
-    c.fill_round_rect(x, y, cw, ch, 16.0, color_ink(), 0.99)
-    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 16.0, 1.0, color_white(), 0.14)
+    c.fill_round_rect(x, y + 6.0, cw, ch, 14.0, color_black(), 0.34)
+    c.fill_round_rect(x, y, cw, ch, 14.0, color_ink(), 0.99)
+    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 13.5, 1.0, color_white(), 0.14)
     c.text(x + 28.0, y + 40.0, 19.0, "Editor shortcuts", color_white(), 0.97, true)
     let kx = x + 32.0
-    help_head_e(mut c, kx, y + 72.0, "TOOLS & STYLE")
+    help_head_e(mut c, kx, y + 72.0, "Tools and style")
     help_row_e(mut c, kx, y + 96.0, "V  +  A L R O P M T N B", "Select · Arrow · Line · Rect · Ellipse · Pencil · Marker · Text · Number · Censor")
     help_row_e(mut c, kx, y + 119.0, "Tab  /  Shift+Tab", "Next / previous tool")
     help_row_e(mut c, kx, y + 142.0, "1 – 8  /  [  ]", "Colour  /  smaller or larger stroke or text")
     help_row_e(mut c, kx, y + 165.0, "Shift + drag", "Square / circle · 45° line snap")
-    help_head_e(mut c, kx, y + 198.0, "SELECT TOOL (V)")
+    help_head_e(mut c, kx, y + 198.0, "Select tool (V)")
     help_row_e(mut c, kx, y + 222.0, "Click annotation", "Select by its shape · drag moves · handles resize · Del deletes")
     help_row_e(mut c, kx, y + 245.0, "Drag empty area", "Move the capture area (annotations follow their pixels)")
     help_row_e(mut c, kx, y + 268.0, "Drag blue handles", "Resize the capture area (recrops from the frozen screen)")
     help_row_e(mut c, kx, y + 291.0, "Arrows", "Move selection, or capture area when nothing is selected")
     help_row_e(mut c, kx, y + 314.0, "Alt + Arrows", "Resize capture area edge when nothing selected (Shift: 10 px)")
-    help_head_e(mut c, kx, y + 347.0, "EDIT")
+    help_head_e(mut c, kx, y + 347.0, "Edit")
     help_row_e(mut c, kx, y + 371.0, "Ctrl+Z  /  Ctrl+Shift+Z", "Undo / redo (annotations and capture-area changes)")
     help_row_e(mut c, kx, y + 394.0, "Ctrl+Y", "Redo")
     help_row_e(mut c, kx, y + 417.0, "Right-click", "Drop draft, or cancel when idle")
     help_row_e(mut c, kx, y + 440.0, "Enter  /  Esc  (typing)", "Commit / discard text")
     help_row_e(mut c, kx, y + 463.0, "Backspace  (typing)", "Delete last character")
-    help_head_e(mut c, kx, y + 496.0, "ACTIONS")
+    help_head_e(mut c, kx, y + 496.0, "Actions")
     help_row_e(mut c, kx, y + 520.0, "Enter  /  Ctrl+C  /  C", "Copy to clipboard and close")
     help_row_e(mut c, kx, y + 543.0, "Ctrl+S  /  S", "Save PNG and close")
     help_row_e(mut c, kx, y + 566.0, "Ctrl+P", "Pin on screen and close")
@@ -1280,11 +1177,12 @@ fn render_editor(e: Editor, mut c: Canvas) needs { Cr } {
 
     if e.toast is .Some(msg) {
         let tw = c.text_width(13.0, msg, false)
-        let pw = tw + 34.0
+        let pw = tw + 36.0
         let tx = (wf - pw) / 2.0
         let ty = hf - 58.0
-        c.fill_round_rect(tx, ty, pw, 36.0, 12.0, color_accent(), 0.97)
-        c.text_mid_centered(tx + pw / 2.0, ty + 18.0, 13.0, msg, color_white(), 1.0, true)
+        c.fill_round_rect(tx, ty, pw, 36.0, 10.0, color_ink(), 0.98)
+        c.stroke_round_rect(tx + 0.5, ty + 0.5, pw - 1.0, 35.0, 9.5, 1.0, color_accent(), 0.9)
+        c.text_mid_centered(tx + pw / 2.0, ty + 18.0, 13.0, msg, color_white(), 0.98, true)
     }
 
     if e.show_help {

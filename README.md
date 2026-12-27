@@ -1,8 +1,9 @@
 # ScreenGrab
 
-A native, macshot-inspired screenshot, annotation and recording tool for Linux — written in
+A native, macshot-inspired screenshot, annotation and recording tool for Linux, written in
 [Blood](https://blood-lang.org). One small binary: Xlib and Cairo via direct FFI, PNG via Blood's
 pure `pkg/image`. Agent-facing usage skill: [`skills/screengrab/SKILL.md`](skills/screengrab/SKILL.md).
+Visual direction: [`DESIGN.md`](DESIGN.md).
 
 Freeze the screen, drag a region or click a window, annotate in place with a floating toolbar,
 then copy to the clipboard, save a PNG, pin it on screen, or record the region with ffmpeg.
@@ -13,7 +14,7 @@ then copy to the clipboard, save a PNG, pin it on screen, or record the region w
 |---|---|
 | ![Selection overlay](docs/demo-selection.png) | ![Annotated output](docs/demo-output.png) |
 
-Shape-tied selection — handles sit on the shape itself (ellipse curve, line endpoints, freehand
+Shape-tied selection: handles sit on the shape itself (ellipse curve, line endpoints, freehand
 extremes, number radius, rect/text frames):
 
 ![Shape-tied selection](docs/demo-shapes.png)
@@ -38,7 +39,7 @@ extremes, number radius, rect/text frames):
 - Edit the capture area too: drag inside to move, drag border handles to resize and re-crop from
   the frozen screen, or use arrows / `Alt`+arrows when nothing is selected. Undo covers it.
 - 8-colour palette, 3 stroke/text sizes, Shift constraints (squares/circles, 45° lines), unlimited
-  undo/redo, contextual tool-name + keycap tip, frosted-glass toolbar.
+  undo/redo, contextual tool-name + keycap tip, graphite toolbar.
 
 **Output**
 - Copy PNG to clipboard (`Enter` / `C` / `Ctrl+C`), save (`Ctrl+S` / `S`), or pin (`Ctrl+P`).
@@ -66,7 +67,7 @@ Use an X11/Xorg session (or Xvfb/Xephyr for testing) for full-screen capture.
 ```sh
 make               # prepares vendor/lib and builds bin/screengrab
 make dev           # debug build with dbg() output: bin/screengrab-dev
-make test          # 42 tests
+make test          # 43 tests
 make check && make lint
 make install       # ~/.local/bin/screengrab + desktop entry + icon (PREFIX=... to override)
 ```
@@ -109,7 +110,7 @@ screengrab help | version
 
 | Input | Action |
 |---|---|
-| Drag | Select an area — releasing opens the editor (or captures with `--no-edit`) |
+| Drag | Select an area; releasing opens the editor (or captures with `--no-edit`) |
 | Click / hover a window | Capture it immediately / highlight it, `Enter` captures |
 | `Tab` | Toggle area / window mode |
 | `F` | Capture the whole screen immediately |
@@ -183,26 +184,27 @@ State files: `history.tsv` (saved captures), `last-capture` (path for bare `scre
 | File | Role |
 |---|---|
 | `src/x11.blood`, `src/cairo.blood` | Direct `extern service` FFI bindings (Xlib + Xinerama, Cairo) |
+| `src/icons.blood`, `src/icon_data.blood` | Phosphor icon lookup and Cairo path fill; generated path opcodes (`scripts/gen_phosphor_icons.py`) |
 | `src/gfx.blood` | `Canvas`: ARGB32 buffer + Cairo context, shapes, gradients, text, bitmap blit/zoom |
 | `src/image_ops.blood`, `src/capture.blood` | `Rect`/`Rgba`/`Bitmap`, PNG via `pkg/image`, pixelation; root capture, window picking, monitor trim/snap |
 | `src/annotations.blood`, `src/edit.blood`, `src/selection.blood` | Annotation model/render/flatten, Shift constraints; Select-tool geometry; capture-area handle geometry |
 | `src/overlay.blood`, `src/editor.blood` | Selection overlay; editor state machine, toolbar layout/drawing, tools, undo/redo, help card |
 | `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood` | Override-redirect app/pin windows, notifications, ffmpeg commands |
 | `src/state.blood`, `src/cli.blood`, `src/main.blood` | Paths/history/clipboard, CLI parser, entry pipeline |
-| `src/tests.blood` | 42 tests; `make lint` reports 0 findings |
+| `src/tests.blood` | 43 tests; `make lint` reports 0 findings |
 
 Design notes: no C shim (Xlib/Cairo structs mirrored with `@repr(C)` in Blood); software rendering
-everywhere — little-endian BGRX/ARGB32 flows from `XGetImage` → `Bitmap` → `Canvas` → `XPutImage`
+everywhere: little-endian BGRX/ARGB32 flows from `XGetImage` → `Bitmap` → `Canvas` → `XPutImage`
 → PNG; override-redirect windows need no window-manager cooperation and the overlay is mapped after
 the screen is grabbed, so it never appears in its own capture.
 
 ## Tests
 
-`make test` runs 42 tests covering geometry, selection and shape-tied Select-tool math, annotation
+`make test` runs 43 tests covering geometry, selection and shape-tied Select-tool math, annotation
 edit/flatten, monitor resolution and toolbar placement, CSD window trimming and drag snapping, CLI
-parsing, bitmap/PNG round-trips, pixelation, Shift constraints, Cairo canvas and GVariant quoting.
-`make lint` reports 0 findings. Demo images are captured under Xephyr from the scene in
-`docs/demo-scene.html`.
+parsing, bitmap/PNG round-trips, pixelation, Shift constraints, Cairo canvas and icon rendering,
+and GVariant quoting. `make lint` reports 0 findings. Demo images are captured under Xephyr from
+the Field Notes desktop in `docs/demo-scene.html`.
 
 ## Limitations
 

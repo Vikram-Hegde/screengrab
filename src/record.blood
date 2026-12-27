@@ -27,7 +27,7 @@ fn run_ffmpeg(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Stdio
             1u8
         },
         std.sys.Nonzero { .. } => {
-            std.sys.Stdio.eprintln("screengrab: ffmpeg failed — check --fps/--duration and that DISPLAY is valid")
+            std.sys.Stdio.eprintln("screengrab: ffmpeg failed. Check --fps/--duration and that DISPLAY is valid.")
             1u8
         },
     }

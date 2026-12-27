@@ -34,12 +34,10 @@ fn paint_toast(mut c: Canvas, ok: bool, title: str, detail: str) needs { Cr } {
     let cy = hf / 2.0
     if ok {
         c.circle(cx, cy, 14.0, Rgba { r: 48, g: 209, b: 88, a: 255 }, 1.0)
-        c.line(cx - 5.5, cy + 0.5, cx - 1.5, cy + 4.5, 2.6, color_white(), 1.0)
-        c.line(cx - 1.5, cy + 4.5, cx + 6.0, cy - 4.5, 2.6, color_white(), 1.0)
+        draw_icon(mut c, .Check, cx, cy, 19.0, color_ink(), 1.0)
     } else {
-        c.circle(cx, cy, 14.0, color_accent(), 1.0)
-        c.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 2.6, color_white(), 1.0)
-        c.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 2.6, color_white(), 1.0)
+        c.circle(cx, cy, 14.0, color_danger(), 1.0)
+        draw_icon(mut c, .X, cx, cy, 17.0, color_white(), 1.0)
     }
     c.text(60.0, 33.0, 14.5, title, color_white(), 0.97, true)
     c.text(60.0, 53.5, 12.0, detail, color_white(), 0.64, false)
