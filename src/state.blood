@@ -255,8 +255,32 @@ pub fn load_last_region() -> Option<Rect> needs { std.sys.Fs, std.sys.Env } {
     .Some(Rect.new(x, y, w, h))
 }
 
+/// Starts `cmd` detached so launching an external viewer or browser can never
+/// block a GUI event loop (and hold up an open overlay with it).
+fn spawn_detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let spawned = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return false }
+    match spawned.detach() {
+        .Ok(_) => true,
+        .Err(std.sys.IoDetachError { child, error }) => {
+            child.abort()
+            let _ = error
+            false
+        },
+    }
+}
+
 /// Opens `path` with `$SCREENGRAB_OPEN_CMD` (the command receives the path) or
-/// `xdg-open`. Shared by the editor and the history viewer.
+/// `xdg-open`. Shared by the editor and the history viewer. The command is
+/// detached instead of awaited, so the caller's UI stays responsive even when
+/// the opened application runs in the foreground.
 pub fn open_path_external(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
     let cmd = match std.sys.Env.var("SCREENGRAB_OPEN_CMD") {
         .Some(prog) => std.sys.shell_command("\"$prog\" \"$path\""),
@@ -266,16 +290,7 @@ pub fn open_path_external(path: str) -> bool needs { std.sys.Env, std.sys.Proces
             c
         },
     }
-    try {
-        let out = std.sys.Process.run(cmd)?
-        match out.status {
-            std.sys.Exit.Code { code } => code == 0u8,
-            _ => false,
-        }
-    } catch {
-        std.sys.IoError { .. } => false,
-        std.sys.Nonzero { .. } => false,
-    }
+    spawn_detached(cmd)
 }
 
 /// Removes every history row pointing at `path` (the file itself is kept).
@@ -320,8 +335,10 @@ pub fn copy_text(text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     std.sys.arg(mut cmd, "UTF8_STRING")
     std.sys.arg(mut cmd, "-i")
     std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 1_500_000_000u64)
     try {
         let out = std.sys.Process.run(cmd)?
+        if out.timed_out { return false }
         match out.status {
             std.sys.Exit.Code { code } => code == 0u8,
             _ => false,
@@ -353,8 +370,10 @@ pub fn copy_png(png: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     std.sys.arg(mut cmd, "image/png")
     std.sys.arg(mut cmd, "-i")
     std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 1_500_000_000u64)
     try {
         let out = std.sys.Process.run(cmd)?
+        if out.timed_out { return false }
         match out.status {
             std.sys.Exit.Code { code } => code == 0u8,
             _ => false,

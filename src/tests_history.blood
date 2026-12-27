@@ -36,6 +36,46 @@ test "history viewer layout fits the monitor and lays out rail and actions" {
     assert picker_action_at(lay, a0.x + a0.w / 2, a0.y + a0.h / 2) is .Some(.Copy)
     assert picker_action_at(lay, a4.x + a4.w / 2, a4.y + a4.h / 2) is .Some(.Remove)
     assert picker_action_at(lay, lay.rail.x, lay.rail.y) is .None
+    // Close button sits in the header and backdrop clicks dismiss the viewer.
+    assert lay.close.x > lay.panel.x && lay.close.right() < lay.panel.right()
+    assert lay.close.y > lay.panel.y && lay.close.bottom() < lay.panel.y + PICKER_HEADER_H.to_i64()
+    assert picker_dismiss_click(lay, lay.close.x + lay.close.w / 2, lay.close.y + lay.close.h / 2)
+    assert picker_dismiss_click(lay, lay.panel.x - 5, lay.panel.y - 5)
+    assert !picker_dismiss_click(lay, lay.rail.x + lay.rail.w / 2, lay.rail.y + lay.rail.h / 2)
+    // The standalone window is exactly the panel with no outer wrapper margin.
+    let wl = picker_layout_panel(Rect.new(0, 0, lay.panel.w, lay.panel.h))
+    assert wl.panel.x == 0 && wl.panel.y == 0
+    assert wl.panel.w == lay.panel.w && wl.panel.h == lay.panel.h
+    assert wl.rail.x > 0 && wl.preview.right() < wl.panel.w
+}
+
+test "width elision keeps long sidebar text within the rail column" {
+    provide { Cr } {
+        let c = Canvas.new(400, 100)
+        let name = "Screenshot_2026-12-28_00-26-47_very_long_wide_WWWWWWWWWWW.png"
+        let out = elide_middle_width(c, name, 12.0, true, 150.0)
+        assert out.contains("…")
+        assert c.text_width(12.0, out, true) <= 150.0
+        let path = "/home/someone/with/a/very/long/home/directory/.local/state/screengrab/history"
+        let pout = elide_middle_width(c, path, 10.0, false, 110.0)
+        assert pout.contains("…")
+        assert c.text_width(10.0, pout, false) <= 110.0
+        assert elide_middle_width(c, "ok", 12.0, false, 50.0) == "ok"
+        assert elide_middle_width(c, name, 12.0, false, 0.0) == ""
+        c.release()
+    }
+}
+
+test "history viewer fade animation eases in and out" {
+    assert picker_fade_opacity(0.0, true) == 0u32
+    assert picker_fade_opacity(1.0, true) == 4294967295u32
+    assert picker_fade_opacity(0.0, false) == 4294967295u32
+    assert picker_fade_opacity(1.0, false) == 0u32
+    let mid_in = picker_fade_opacity(0.5, true)
+    assert mid_in > 0u32 && mid_in < 4294967295u32
+    // Entering grows and exiting shrinks over time.
+    assert picker_fade_opacity(0.75, true) > mid_in
+    assert picker_fade_opacity(0.75, false) < picker_fade_opacity(0.25, false)
 }
 
 test "history viewer scroll selection stays visible and clamps at ends" {

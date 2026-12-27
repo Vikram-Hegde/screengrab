@@ -27,17 +27,17 @@ a `.deb` for Debian and Ubuntu on amd64 or arm64, and a `.tar.gz` with the binar
 icon and docs. To install a downloaded package:
 
 ```sh
-sudo apt install ./screengrab_0.2.0_amd64.deb
+sudo apt install ./screengrab_0.2.1_amd64.deb
 ```
 
-The `.deb` depends on `libx11-6`, `libxinerama1` and `libcairo2`, and recommends `xclip` and
-`ffmpeg`.
+The `.deb` depends on `libx11-6`, `libxinerama1`, `libxext6` and `libcairo2`, and recommends
+`xclip` and `ffmpeg`.
 
 ### From source
 
-You need Blood 0.0.25 and Clang 16 or newer, plus the X11, Xinerama and Cairo libraries. On
-Debian or Ubuntu the packages are `libx11-6`, `libxinerama1` and `libcairo2`. Clipboard copy
-needs `xclip`; recording needs `ffmpeg` built with `x11grab` and `libx264`.
+You need Blood 0.0.25 and Clang 16 or newer, plus the X11, Xinerama, Xext and Cairo libraries. On
+Debian or Ubuntu the packages are `libx11-6`, `libxinerama1`, `libxext6` and `libcairo2`. Clipboard
+copy needs `xclip`; recording needs `ffmpeg` built with `x11grab` and `libx264`.
 
 ```sh
 make               # builds bin/screengrab
@@ -45,7 +45,7 @@ make install       # installs to ~/.local/bin plus a desktop entry and icon
 make dist          # builds dist/screengrab_<version>_<arch>.deb, tarball and SHA256SUMS
 ```
 
-`make` first copies the system X11, Xinerama and Cairo libraries into `vendor/lib` (Blood does
+`make` first copies the system X11, Xinerama, Xext and Cairo libraries into `vendor/lib` (Blood does
 not follow symlinks inside a package) and fetches the locked `image` package with `blood pkg
 fetch`. Set `PREFIX` if you want to install somewhere other than your home directory.
 
@@ -54,8 +54,8 @@ To start a capture or open the history viewer from the keyboard, bind `screengra
 Shortcuts; `Super+Shift+X` and `Super+Shift+G` work well (the installer cannot set these
 automatically for every desktop). KDE and Xfce have similar panels.
 
-Other targets: `make test` (109 tests), `make check`, `make lint`, and `make dev` (debug binary).
-Pushing a tag such as `v0.2.0` runs the release workflow, which tests amd64 and arm64, builds the
+Other targets: `make test` (112 tests), `make check`, `make lint`, and `make dev` (debug binary).
+Pushing a tag such as `v0.2.1` runs the release workflow, which tests amd64 and arm64, builds the
 `.deb` and tarball for both, and attaches them with checksums to a GitHub release.
 
 ## Usage
@@ -152,11 +152,13 @@ image, `S` saves a copy, `P` copies its source path, `+`/`-` or the mouse wheel 
 resets zoom. `screengrab pin FILE` works with PNG, JPEG, GIF, WebP, BMP, QOI and PPM files. With no
 file argument it pins the most recent save. Copies and pins also get a private copy under the
 state `history/` folder so they appear in history even without saving to Pictures.
-`screengrab history --pick [N]` opens a history viewer
-over the current screen: a scrollable thumbnail rail on the left, a large preview on the right, and
-quick actions for the selected capture. `↑`/`↓` or the mouse wheel scroll and select, `Enter`/`P`
-or the Pin button pins it, `C` copies the image, `O` opens it externally, `Y` copies its file path,
-`Delete` removes the history entry (the file stays on disk), and `Esc`/right-click closes.
+`screengrab history --pick [N]` opens a centered history viewer window (no screen capture
+backdrop): a scrollable thumbnail rail on the left, a large preview on the right, and quick actions
+for the selected capture. `↑`/`↓` or the mouse wheel scroll and select, `Enter`/`P` or the Pin
+button pins it, `C` copies the image, `O` opens it externally, `Y` copies its file path, `Delete`
+removes the history entry (the file stays on disk), and `Esc`, right-click or the close button
+closes. The viewer does not grab the keyboard or pointer, so desktop shortcuts such as `Alt+Tab`
+keep working while it is open.
 
 **Recording.** `screengrab record` shows the same region picker, then passes the rectangle to
 `ffmpeg -f x11grab`. Without `--duration` it records until `Ctrl+C`. GIF output is converted in a

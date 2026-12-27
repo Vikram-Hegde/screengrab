@@ -28,7 +28,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget gnupg dpkg-dev libx11-6 libxinerama1 libcairo2
+          sudo apt-get install -y wget gnupg dpkg-dev libx11-6 libxinerama1 libxext6 libcairo2
           sudo install -d -m 0755 /etc/apt/keyrings
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
@@ -121,8 +121,8 @@ jobs:
           install -Dm755 screengrab-${version}-linux-amd64/screengrab ~/.local/bin/screengrab
           \`\`\`
 
-          Check downloads with \`sha256sum -c SHA256SUMS\`. The binary needs X11, Xinerama and
-          Cairo, plus \`xclip\` for clipboard copy and \`ffmpeg\` for recording.
+          Check downloads with \`sha256sum -c SHA256SUMS\`. The binary needs X11, Xinerama, Xext
+          and Cairo, plus \`xclip\` for clipboard copy and \`ffmpeg\` for recording.
           EOF
           )
           gh release create "$GITHUB_REF_NAME" dist/* \

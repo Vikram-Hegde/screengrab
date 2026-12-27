@@ -293,6 +293,34 @@ test "canvas paints shapes and measures text" {
     }
 }
 
+test "scaled and zoomed bitmap draws do not repeat outside their dest" {
+    provide { Cr } {
+        let c = Canvas.new(80, 60)
+        c.clear(color_white(), 1.0)
+        let b = Bitmap.new(4, 4)
+        fill_test(mut b, Rect.new(0, 0, 4, 4), color_black())
+        c.draw_bitmap_scaled(b, 10.0, 10.0, 16.0, 12.0, 1.0)
+        // Destination rectangle is painted.
+        let inside = (14u64 * 80u64 + 14u64) * 4u64
+        assert c.buf[inside] == 0u8 && c.buf[inside + 3u64] == 255u8
+        // Outside it stays white instead of tiling the source pattern.
+        let outside = (30u64 * 80u64 + 30u64) * 4u64
+        assert c.buf[outside] == 255u8 && c.buf[outside + 3u64] == 255u8
+        let far = (55u64 * 80u64 + 75u64) * 4u64
+        assert c.buf[far] == 255u8 && c.buf[far + 3u64] == 255u8
+        // Zoomed draws have the same clip-to-destination guarantee.
+        let c2 = Canvas.new(80, 60)
+        c2.clear(color_white(), 1.0)
+        c2.draw_zoomed(b, Rect.new(0, 0, 4, 4), 10.0, 10.0, 2.0)
+        let z_in = (14u64 * 80u64 + 14u64) * 4u64
+        let z_out = (25u64 * 80u64 + 25u64) * 4u64
+        assert c2.buf[z_in] == 0u8
+        assert c2.buf[z_out] == 255u8 && c2.buf[z_out + 3u64] == 255u8
+        c.release()
+        c2.release()
+    }
+}
+
 test "flatten draws stroke annotations onto the base image" {
     provide { Cr } {
         let base = Bitmap.new(60, 40)

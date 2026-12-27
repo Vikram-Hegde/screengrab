@@ -61,7 +61,7 @@ CONTROL
     fi
     glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
     [ -n "${glibc:-}" ] || glibc=2.35
-    printf 'libc6 (>= %s), libx11-6, libxinerama1, libcairo2\n' "$glibc"
+    printf 'libc6 (>= %s), libx11-6, libxinerama1, libxext6, libcairo2\n' "$glibc"
 }
 
 if [ "$what" = "all" ] || [ "$what" = "tar" ]; then

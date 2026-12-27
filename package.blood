@@ -1,6 +1,6 @@
 Package {
     name: "screengrab"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "screengrab.main"
     src: "src"
     deps: [Dep { name: "image", source: .Blood }]
@@ -11,6 +11,7 @@ Package {
             "XSync", "XFlush", "XPending", "XNextEvent", "XLookupString", "XSetErrorHandler",
             "XCreateWindow", "XChangeWindowAttributes", "XMapWindow", "XUnmapWindow",
             "XDestroyWindow", "XMoveWindow", "XRaiseWindow", "XSetInputFocus",
+            "XInternAtom", "XChangeProperty", "XStoreName", "XShapeCombineRectangles",
             "XCreateGC", "XFreeGC", "XCreateImage", "XPutImage",
             "XCreateFontCursor", "XDefineCursor", "XFreeCursor",
             "XGrabPointer", "XUngrabPointer", "XGrabKeyboard", "XUngrabKeyboard",
@@ -32,7 +33,7 @@ Package {
             "cairo_set_antialias",
         ]
         linux: Link {
-            libs: ["X11", "Xinerama", "cairo"]
+            libs: ["X11", "Xinerama", "Xext", "cairo"]
             lib_dirs: ["vendor/lib"]
         }
     }

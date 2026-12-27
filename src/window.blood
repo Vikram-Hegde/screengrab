@@ -25,10 +25,48 @@ pub fn AppWindow.open(
     event_mask: i64,
     cursor_shape: u32,
 ) -> Option<AppWindow> needs { X11, Cr } {
+    open_app_window(d, root, x, y, w, h, w, h, event_mask, cursor_shape, false)
+}
+
+/// Like [[AppWindow.open]] but creates a normal managed window so the window
+/// manager/Shell/Pop Shell can focus, tile, decorate and Alt+Tab it. The
+/// canvas is sized to the whole root so later WM/tiling resizes can redraw
+/// without reallocating; `w`/`h` track the current client window size.
+pub fn AppWindow.open_managed(
+    d: Display,
+    root: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    event_mask: i64,
+    cursor_shape: u32,
+) -> Option<AppWindow> needs { X11, Cr } {
+    let scr = X11.default_screen(d)
+    let sw = X11.display_width(d, scr).to_u32()
+    let sh = X11.display_height(d, scr).to_u32()
+    let cw = if w > sw { w } else { sw }
+    let ch = if h > sh { h } else { sh }
+    open_app_window(d, root, x, y, w, h, cw, ch, event_mask, cursor_shape, true)
+}
+
+fn open_app_window(
+    d: Display,
+    root: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    event_mask: i64,
+    cursor_shape: u32,
+    managed: bool,
+) -> Option<AppWindow> needs { X11, Cr } {
     if w == 0u32 || h == 0u32 {
         return .None
     }
-    let canvas = Canvas.new(w, h)
+    let canvas = Canvas.new(canvas_w, canvas_h)
     let cw = canvas.w
     let ch = canvas.h
     let scr = X11.default_screen(d)
@@ -40,7 +78,11 @@ pub fn AppWindow.open(
         canvas.release()
         return .None
     }
-    let win = open_window(d, root, x, y, cw, ch, event_mask, cursor_shape)
+    let win = if managed {
+        open_managed_window(d, root, x, y, w, h, event_mask, cursor_shape)
+    } else {
+        open_window(d, root, x, y, w, h, event_mask, cursor_shape)
+    }
     if win == 0u64 {
         // XCreateWindow failed (recorded by our error handler): free what we made.
         destroy_image_keep_buffer(img)
@@ -55,7 +97,7 @@ pub fn AppWindow.open(
         canvas.release()
         return .None
     }
-    .Some(AppWindow { d, win, gc, img, canvas, w: cw, h: ch })
+    .Some(AppWindow { d, win, gc, img, canvas, w, h })
 }
 
 /// Flushes Cairo and copies the canvas to the window.

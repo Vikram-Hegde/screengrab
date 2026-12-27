@@ -11,6 +11,12 @@ priv enum PickerDecision {
 }
 
 @derive(Copy, Eq)
+priv enum PickerMotion {
+    Entering
+    Settled
+}
+
+@derive(Copy, Eq)
 priv enum HistoryAction {
     Copy
     Pin
@@ -46,6 +52,9 @@ priv const PICKER_THUMB_H: f64 = 64.0
 priv const PICKER_ACTION_W: f64 = 92.0
 priv const PICKER_ACTION_H: f64 = 34.0
 priv const PICKER_ACTION_GAP: f64 = 8.0
+priv const PICKER_CLOSE_SIZE: f64 = 28.0
+priv const PICKER_FRAME_W: f64 = 48.0
+priv const PICKER_FRAME_H: f64 = 56.0
 
 fn path_basename(path: str) -> str {
     let slash: i64 = -1
@@ -93,6 +102,7 @@ priv struct PickerLayout {
     rail: Rect
     preview: Rect
     footer: Rect
+    close: Rect
     row_h: f64
     thumb_w: f64
     thumb_h: f64
@@ -102,11 +112,19 @@ priv struct PickerLayout {
 }
 
 fn picker_layout(ui: Rect) -> PickerLayout {
-    let pw = f64_min(1180.0, f64_max(ui.w.to_f64() - 48.0, 240.0))
-    let ph = f64_min(720.0, f64_max(ui.h.to_f64() - 56.0, 300.0))
+    let pw = f64_min(1180.0, f64_max(ui.w.to_f64() - PICKER_FRAME_W, 240.0))
+    let ph = f64_min(720.0, f64_max(ui.h.to_f64() - PICKER_FRAME_H, 300.0))
     let px = ui.x.to_f64() + (ui.w.to_f64() - pw) / 2.0
     let py = ui.y.to_f64() + (ui.h.to_f64() - ph) / 2.0
     let panel = Rect.new(px.round().to_i64(), py.round().to_i64(), pw.round().to_i64(), ph.round().to_i64())
+    picker_layout_panel(panel)
+}
+
+fn picker_layout_panel(panel: Rect) -> PickerLayout {
+    let px = panel.x.to_f64()
+    let py = panel.y.to_f64()
+    let pw = panel.w.to_f64()
+    let ph = panel.h.to_f64()
     let footer_y = py + ph - PICKER_FOOTER_H
     let rail_w0 = f64_min(360.0, f64_max(pw * 0.32, 200.0))
     let rail_w = f64_min(rail_w0, f64_max(pw - PICKER_PAD * 2.0 - PICKER_GAP - 120.0, 100.0))
@@ -130,8 +148,14 @@ fn picker_layout(ui: Rect) -> PickerLayout {
         (pw - PICKER_PAD * 2.0).round().to_i64(),
         (PICKER_FOOTER_H - 18.0).round().to_i64(),
     )
+    let close = Rect.new(
+        (px + pw - PICKER_PAD - PICKER_CLOSE_SIZE).round().to_i64(),
+        (py + (PICKER_HEADER_H - PICKER_CLOSE_SIZE) / 2.0).round().to_i64(),
+        PICKER_CLOSE_SIZE.round().to_i64(),
+        PICKER_CLOSE_SIZE.round().to_i64(),
+    )
     PickerLayout {
-        panel, rail, preview, footer,
+        panel, rail, preview, footer, close,
         row_h: PICKER_ROW_H,
         thumb_w: PICKER_THUMB_W,
         thumb_h: PICKER_THUMB_H,
@@ -139,6 +163,48 @@ fn picker_layout(ui: Rect) -> PickerLayout {
         action_h: PICKER_ACTION_H,
         action_gap: PICKER_ACTION_GAP,
     }
+}
+
+/// True when a left click at root coordinates should dismiss the viewer:
+/// the close button or the dimmed backdrop outside the panel.
+fn picker_dismiss_click(lay: PickerLayout, x: i64, y: i64) -> bool {
+    lay.close.contains(x, y) || !lay.panel.contains(x, y)
+}
+
+/// Smoothstep opacity multiplier (0..1) for the fade in/out animation.
+fn picker_fade_factor(t: f64, entering: bool) -> f64 {
+    let c = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let eased = c * c * (3.0 - 2.0 * c)
+    if entering { eased } else { 1.0 - eased }
+}
+
+fn picker_fade_opacity(t: f64, entering: bool) -> u32 {
+    let max = 4294967295.0
+    (picker_fade_factor(t, entering) * max).to_u64().to_u32()
+}
+
+/// Middle-elides `s` until its rendered width fits within `max_w` pixels.
+/// Character-count elision can overflow because glyph widths vary widely.
+fn elide_middle_width(c: Canvas, s: str, size: f64, bold: bool, max_w: f64) -> str needs { Cr } {
+    if max_w <= 0.0 { return "" }
+    if c.text_width(size, s, bold) <= max_w { return s.clone() }
+    if c.text_width(size, "…", bold) > max_w { return "" }
+    let n = s.len()
+    let best = "…"
+    if n <= 1u64 { return best }
+    let lo: u64 = 1u64
+    let hi: u64 = n
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cand = elide_middle(s, mid)
+        if c.text_width(size, cand, bold) <= max_w {
+            best = cand.clone()
+            lo = mid + 1u64
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    best
 }
 
 fn picker_visible_rows(lay: PickerLayout) -> u64 {
@@ -263,48 +329,58 @@ fn draw_fit_bitmap(mut c: Canvas, img: Bitmap, box: Rect, alpha: f64) needs { Cr
 
 fn draw_history_viewer(
     mut c: Canvas,
-    shot: Bitmap,
     cards: Vec<HistoryCard>,
     selected: u64,
     scroll: u64,
     lay: PickerLayout,
     hover_action: Option<HistoryAction>,
     status: str,
-    ui: Rect,
 ) needs { Cr } {
     let wf = c.w.to_f64()
     let hf = c.h.to_f64()
-    if shot.w > 0u64 && shot.h > 0u64 {
-        c.draw_bitmap(shot, 0.0, 0.0, 1.0)
-        c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.64)
-    } else {
-        c.fill_rect(0.0, 0.0, wf, hf, color_ink(), 0.96)
-    }
+    // The viewer window itself is the panel; no screenshot backdrop or outer
+    // wrapper frame is drawn around it.
+    c.fill_rect(0.0, 0.0, wf, hf, color_ink(), 1.0)
     let p = lay.panel
     let px = p.x.to_f64()
     let py = p.y.to_f64()
     let pw = p.w.to_f64()
     let ph = p.h.to_f64()
-    c.fill_round_rect(px, py + 8.0, pw, ph, 16.0, color_black(), 0.36)
-    c.fill_round_rect(px, py, pw, ph, 16.0, color_ink(), 0.985)
+    c.fill_round_rect(px, py, pw, ph, 16.0, color_ink(), 1.0)
     c.stroke_round_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 15.5, 1.0, color_white(), 0.16)
     // Header.
-    c.text_mid(px + PICKER_PAD, py + 23.0, 17.0, "Recent captures", color_white(), 0.97, true)
-    c.text_mid(px + PICKER_PAD + 156.0, py + 24.0, 11.5, "${cards.len()} saved", color_white(), 0.50, false)
+    let title = "Recent captures"
+    let title_w = c.text_width(17.0, title, true)
+    c.text_mid(px + PICKER_PAD, py + 23.0, 17.0, title, color_white(), 0.97, true)
+    c.text_mid(px + PICKER_PAD + title_w + 12.0, py + 24.0, 11.5, "${cards.len()} saved", color_white(), 0.50, false)
+    let header_right = lay.close.x.to_f64() - 10.0
     if status.len() > 0 {
         let sw = c.text_width(11.5, status, false)
-        c.text_mid_centered(px + pw - PICKER_PAD - sw / 2.0, py + 24.0, 11.5, status, color_guide(), 0.92, true)
+        c.text_mid_centered(header_right - sw / 2.0, py + 24.0, 11.5, status, color_guide(), 0.92, true)
     } else {
         let hint = "↑↓ choose · Enter pin · C copy · O open · Del remove · Esc close"
         let hw = c.text_width(11.5, hint, false)
-        c.text_mid_centered(px + pw - PICKER_PAD - hw / 2.0, py + 24.0, 11.5, hint, color_white(), 0.46, false)
+        c.text_mid_centered(header_right - hw / 2.0, py + 24.0, 11.5, hint, color_white(), 0.46, false)
     }
     c.line(px + PICKER_PAD, py + PICKER_HEADER_H - 1.0, px + pw - PICKER_PAD, py + PICKER_HEADER_H - 1.0, 1.0, color_white(), 0.09)
+    // Always-visible close button so a mouse alone can dismiss the viewer.
+    let cr = lay.close
+    let cx = cr.x.to_f64()
+    let cy = cr.y.to_f64()
+    let cw = cr.w.to_f64()
+    let ch = cr.h.to_f64()
+    c.fill_round_rect(cx, cy, cw, ch, 8.0, color_white(), 0.07)
+    c.stroke_round_rect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 7.5, 1.0, color_white(), 0.16)
+    let inset = 9.0
+    c.line(cx + inset, cy + inset, cx + cw - inset, cy + ch - inset, 1.6, color_white(), 0.85)
+    c.line(cx + cw - inset, cy + inset, cx + inset, cy + ch - inset, 1.6, color_white(), 0.85)
 
     // Left rail.
     let rail = lay.rail
     c.fill_round_rect(rail.x.to_f64(), rail.y.to_f64(), rail.w.to_f64(), rail.h.to_f64(), 12.0, color_black(), 0.22)
     c.stroke_round_rect(rail.x.to_f64() + 0.5, rail.y.to_f64() + 0.5, rail.w.to_f64() - 1.0, rail.h.to_f64() - 1.0, 11.5, 1.0, color_white(), 0.06)
+    c.save()
+    c.clip_round_rect(rail.x.to_f64(), rail.y.to_f64(), rail.w.to_f64(), rail.h.to_f64(), 12.0)
     let vis_n = picker_visible_rows(lay)
     let n = cards.len()
     if n == 0u64 {
@@ -346,11 +422,13 @@ fn draw_history_viewer(
             draw_fit_bitmap(mut c, img, Rect.new(tb.x + 3, tb.y + 3, tb.w - 6, tb.h - 6), 1.0)
         }
         let tx = tb.x.to_f64() + tb.w.to_f64() + 10.0
-        let label = elide_middle(card.label, 34u64)
+        let text_w = f64_max(r.right().to_f64() - 8.0 - tx, 0.0)
+        let label = elide_middle_width(c, card.label, 12.0, true, text_w)
         c.text_mid(tx, ry + 22.0, 12.0, label, color_white(), if is_sel { 0.98 } else { 0.86 }, true)
         let dims = if card.width > 0u64 { "${card.width} × ${card.height}" } else { "Unavailable" }
-        c.text_mid(tx, ry + 43.0, 11.0, dims, color_white(), 0.58, false)
-        let parent = elide_middle(parent_dir(card.path), 30u64)
+        let dims_shown = elide_middle_width(c, dims, 11.0, false, text_w)
+        c.text_mid(tx, ry + 43.0, 11.0, dims_shown, color_white(), 0.58, false)
+        let parent = elide_middle_width(c, parent_dir(card.path), 10.0, false, text_w)
         c.text_mid(tx, ry + 62.0, 10.0, parent, color_white(), 0.40, false)
     }
     // Rail scrollbar.
@@ -363,6 +441,7 @@ fn draw_history_viewer(
         let by = rail.y.to_f64() + 6.0 + (track_h - bar_h) * frac
         c.fill_round_rect(bx, by, 3.0, bar_h, 1.5, color_white(), 0.32)
     }
+    c.restore()
 
     // Preview pane.
     let pv = lay.preview
@@ -370,10 +449,12 @@ fn draw_history_viewer(
     c.stroke_round_rect(pv.x.to_f64() + 0.5, pv.y.to_f64() + 0.5, pv.w.to_f64() - 1.0, pv.h.to_f64() - 1.0, 11.5, 1.0, color_white(), 0.08)
     if selected < n {
         let card = cards[selected]
-        let title = elide_middle(card.label, 52u64)
-        c.text_mid(pv.x.to_f64() + 16.0, pv.y.to_f64() + 22.0, 13.5, title, color_white(), 0.96, true)
         let dims = if card.width > 0u64 { "${card.width} × ${card.height}" } else { "" }
-        c.text_mid_centered(pv.right().to_f64() - 16.0 - c.text_width(11.0, dims, false) / 2.0, pv.y.to_f64() + 22.0, 11.0, dims, color_white(), 0.52, false)
+        let dims_w = c.text_width(11.0, dims, false)
+        let title_max = f64_max(pv.w.to_f64() - 32.0 - dims_w - 12.0, 0.0)
+        let title = elide_middle_width(c, card.label, 13.5, true, title_max)
+        c.text_mid(pv.x.to_f64() + 16.0, pv.y.to_f64() + 22.0, 13.5, title, color_white(), 0.96, true)
+        c.text_mid_centered(pv.right().to_f64() - 16.0 - dims_w / 2.0, pv.y.to_f64() + 22.0, 11.0, dims, color_white(), 0.52, false)
         let box = Rect.new(
             pv.x + 16,
             pv.y + 42,
@@ -435,7 +516,6 @@ fn draw_history_viewer(
         }
         c.text_mid_centered(x + w / 2.0, y + h / 2.0, 12.0, action_label(act), color_white(), 0.95, true)
     }
-    let _ = ui
 }
 
 /// Shows the history viewer and blocks until the user pins and entry or closes.
@@ -446,26 +526,50 @@ pub fn pick_history(screen: Screen, paths: Vec<str>) -> Option<str> needs { X11,
     for i in 0..n {
         cards.push(load_history_card(paths[i]))
     }
-    let shot = capture_root(screen.d, screen.root, screen.w, screen.h) ?? Bitmap.new(0, 0)
     let d = screen.d
-    let w = screen.w.to_u32()
-    let h = screen.h.to_u32()
-    let .Some(ws) = AppWindow.open(d, screen.root, 0, 0, w, h, KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK, XC_LEFT_PTR) else { return .None }
-    let _ = X11.grab_pointer(d, ws.win, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
-    let _ = X11.grab_keyboard(d, ws.win, 0, 1, 1, 0)
-    let _ = X11.set_input_focus(d, ws.win, 1, 0)
-    let _ = X11.flush(d)
     let mons = monitors(d, screen.w.to_i64(), screen.h.to_i64())
-    let (px, py) = pointer_xy(d, screen.root)
-    let ui = monitor_at(mons, px, py)
-    let lay = picker_layout(ui)
+    let (ptr_x, ptr_y) = pointer_xy(d, screen.root)
+    let ui = monitor_at(mons, ptr_x, ptr_y)
+    let target = picker_layout(Rect.new(0, 0, ui.w, ui.h))
+    let win_w = target.panel.w
+    let win_h = target.panel.h
+    let win_x = (ui.x + (ui.w - win_w) / 2).to_i32()
+    let win_y = (ui.y + (ui.h - win_h) / 2).to_i32()
+    // Open as a normal managed window: no screen capture backdrop is needed,
+    // GNOME/Mutter can focus/decorate/tile it via Pop Shell, and no keyboard
+    // or pointer grabs are used so desktop shortcuts stay available.
+    let .Some(ws) = AppWindow.open_managed(d, screen.root, win_x, win_y, win_w.to_u32(), win_h.to_u32(), KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | FOCUS_CHANGE_MASK | STRUCTURE_NOTIFY_MASK, XC_LEFT_PTR) else { return .None }
+    // Sync first so the map request has completed and the window is viewable;
+    // position the floating window explicitly and focus it before starting the
+    // event loop.
+    let _ = X11.sync(d, 0)
+    let _ = X11.move_window(d, ws.win, win_x, win_y)
+    let _ = X11.raise_window(d, ws.win)
+    let _ = X11.sync(d, 0)
+    let _ = X11.set_input_focus(d, ws.win, 1, 0)
+    let _ = X11.sync(d, 0)
+    let focused = false
+    let focus_until = std.time.wall_ns() + 600_000_000i64
+    let next_focus_try = 0i64
+    let wm_protocols = X11.intern_atom(d, std.ffi.cstr_static("WM_PROTOCOLS"), 0)
+    let wm_delete = X11.intern_atom(d, std.ffi.cstr_static("WM_DELETE_WINDOW"), 0)
+    let opacity_atom = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_WINDOW_OPACITY"), 0)
+    let lay = picker_layout_panel(Rect.new(0, 0, win_w, win_h))
     let selected = 0u64
     let scroll = 0u64
     let hover_action: Option<HistoryAction> = .None
     let status = ""
     let status_until = 0i64
     let decision = PickerDecision.Pending
-    let dirty = true
+    let fade_in_ns = 150_000_000i64
+    let fade_out_ns = 110_000_000i64
+    let opened_at = std.time.wall_ns()
+    let motion = PickerMotion.Entering
+    // Paint the first frame before entering the event loop so the compositor
+    // never scales/fades an empty black window in.
+    draw_history_viewer(mut ws.canvas, cards, selected, scroll, lay, hover_action, status)
+    ws.present()
+    let dirty = false
     let ev = XEvent {}
     while decision is .Pending {
         while X11.pending(d) > 0 {
@@ -539,8 +643,11 @@ pub fn pick_history(screen: Screen, paths: Vec<str>) -> Option<str> needs { X11,
                 }
             } else if typ == EVENT_BUTTON_PRESS {
                 let btn = ev_button(ev)
-                let x = ev_x_root(ev)
-                let y = ev_y_root(ev)
+                let x = ev_x(ev)
+                let y = ev_y(ev)
+                // Restore focus in case the window manager moved it.
+                let _ = X11.set_input_focus(d, ws.win, 1, 0)
+                let _ = X11.flush(d)
                 if btn == BUTTON_WHEEL_UP || btn == BUTTON_WHEEL_DOWN {
                     let max_scroll = if n_now > vis_n { n_now - vis_n } else { 0u64 }
                     if btn == BUTTON_WHEEL_UP {
@@ -553,41 +660,45 @@ pub fn pick_history(screen: Screen, paths: Vec<str>) -> Option<str> needs { X11,
                 } else if btn == BUTTON_RIGHT {
                     decision = .Cancelled
                 } else if btn == BUTTON_LEFT {
-                    match picker_action_at(lay, x, y) {
-                        .Some(act) => {
-                            let (outcome, msg) = execute_history_action(act, cards, selected)
-                            status = msg.clone()
-                            status_until = std.time.wall_ns() + 2_000_000_000i64
-                            match outcome {
-                                .Chosen(i) => decision = .Chosen(i),
-                                .Cancelled => decision = .Cancelled,
-                                .Removed => {
-                                    let _ = cards.try_remove(selected)
-                                    if cards.len() == 0 {
-                                        decision = .Cancelled
-                                    } else if selected >= cards.len() {
-                                        selected = cards.len() - 1u64
-                                    }
-                                    scroll = picker_ensure_visible(selected, scroll, picker_visible_rows(lay), cards.len())
-                                },
-                                .Stay => {},
-                            }
-                            dirty = true
-                        },
-                        .None => {
-                            match picker_hit_row(lay, scroll, n_now, x, y) {
-                                .Some(i) => {
-                                    selected = i
-                                    dirty = true
-                                },
-                                .None => {},
-                            }
-                        },
+                    if picker_dismiss_click(lay, x, y) {
+                        decision = .Cancelled
+                    } else {
+                        match picker_action_at(lay, x, y) {
+                            .Some(act) => {
+                                let (outcome, msg) = execute_history_action(act, cards, selected)
+                                status = msg.clone()
+                                status_until = std.time.wall_ns() + 2_000_000_000i64
+                                match outcome {
+                                    .Chosen(i) => decision = .Chosen(i),
+                                    .Cancelled => decision = .Cancelled,
+                                    .Removed => {
+                                        let _ = cards.try_remove(selected)
+                                        if cards.len() == 0 {
+                                            decision = .Cancelled
+                                        } else if selected >= cards.len() {
+                                            selected = cards.len() - 1u64
+                                        }
+                                        scroll = picker_ensure_visible(selected, scroll, picker_visible_rows(lay), cards.len())
+                                    },
+                                    .Stay => {},
+                                }
+                                dirty = true
+                            },
+                            .None => {
+                                match picker_hit_row(lay, scroll, n_now, x, y) {
+                                    .Some(i) => {
+                                        selected = i
+                                        dirty = true
+                                    },
+                                    .None => {},
+                                }
+                            },
+                        }
                     }
                 }
             } else if typ == EVENT_MOTION_NOTIFY {
-                let x = ev_x_root(ev)
-                let y = ev_y_root(ev)
+                let x = ev_x(ev)
+                let y = ev_y(ev)
                 let new_hover = picker_action_at(lay, x, y)
                 match new_hover {
                     .Some(a) => {
@@ -604,25 +715,85 @@ pub fn pick_history(screen: Screen, paths: Vec<str>) -> Option<str> needs { X11,
                     .Some(i) => { if i != selected { selected = i; dirty = true } },
                     .None => {},
                 }
+            } else if typ == EVENT_FOCUS_IN {
+                focused = true
+            } else if typ == EVENT_CONFIGURE_NOTIFY {
+                // The WM/Pop Shell can tile, maximize or resize the window at
+                // any time; rebuild the layout for the new client size.
+                let nw = ev_configure_w(ev)
+                let nh = ev_configure_h(ev)
+                if nw > 0u32 && nh > 0u32 && (nw != ws.w || nh != ws.h) {
+                    ws.w = nw
+                    ws.h = nh
+                    shape_round_window(d, ws.win, nw, nh, 16)
+                    lay = picker_layout_panel(Rect.new(0, 0, nw.to_i64(), nh.to_i64()))
+                    dirty = true
+                }
+            } else if typ == EVENT_CLIENT_MESSAGE {
+                if ev_message_type(ev) == wm_protocols && ev_client_data0(ev) == wm_delete {
+                    decision = .Cancelled
+                }
             } else if typ == EVENT_EXPOSE {
                 dirty = true
+                // Retry focus on expose in case the initial request raced the
+                // window manager or mapping.
+                if !focused {
+                    let _ = X11.set_input_focus(d, ws.win, 1, 0)
+                    let _ = X11.flush(d)
+                }
             }
         }
-        if !(decision is .Pending) { break }
+        if !(decision is .Pending) {
+            // Fade out before tearing the window down; destroying immediately
+            // makes the exit pop/flash like a CRT switching off.
+            let out_start = std.time.wall_ns()
+            while true {
+                let elapsed = std.time.wall_ns() - out_start
+                if elapsed >= fade_out_ns { break }
+                let t = elapsed.to_f64() / fade_out_ns.to_f64()
+                set_window_opacity(d, ws.win, opacity_atom, picker_fade_opacity(t, false))
+                let _ = X11.flush(d)
+                std.time.sleep(std.time.millis(8))
+            }
+            set_window_opacity(d, ws.win, opacity_atom, 0u32)
+            let _ = X11.flush(d)
+            break
+        }
         let now = std.time.wall_ns()
+        match motion {
+            .Entering => {
+                let elapsed = now - opened_at
+                if elapsed >= fade_in_ns {
+                    set_window_opacity(d, ws.win, opacity_atom, 4294967295u32)
+                    let _ = X11.flush(d)
+                    motion = .Settled
+                } else {
+                    let t = elapsed.to_f64() / fade_in_ns.to_f64()
+                    set_window_opacity(d, ws.win, opacity_atom, picker_fade_opacity(t, true))
+                    let _ = X11.flush(d)
+                }
+            },
+            .Settled => {},
+        }
+        // Some window managers ignore focus requests while a launcher is still
+        // winding down; keep retrying briefly until we see FocusIn.
+        if !focused && now < focus_until && now >= next_focus_try {
+            let _ = X11.raise_window(d, ws.win)
+            let _ = X11.set_input_focus(d, ws.win, 1, 0)
+            let _ = X11.flush(d)
+            next_focus_try = now + 40_000_000i64
+        }
         if status.len() > 0 && now >= status_until {
             status = ""
             dirty = true
         }
         if dirty {
-            draw_history_viewer(mut ws.canvas, shot, cards, selected, scroll, lay, hover_action, status, ui)
+            draw_history_viewer(mut ws.canvas, cards, selected, scroll, lay, hover_action, status)
             ws.present()
             dirty = false
         }
         std.time.sleep(std.time.millis(4))
     }
-    let _ = X11.ungrab_pointer(d, 0)
-    let _ = X11.ungrab_keyboard(d, 0)
     let _ = X11.flush(d)
     ws.close()
     match decision {

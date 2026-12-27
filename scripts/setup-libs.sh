@@ -1,5 +1,5 @@
 #!/bin/sh
-# ScreenGrab links directly against Xlib, Xinerama and Cairo. Most desktop Linux installs
+# ScreenGrab links directly against Xlib, Xinerama, Xext and Cairo. Most desktop Linux installs
 # only ship the versioned shared objects (libX11.so.6, libcairo.so.2) in the
 # runtime packages, without the unversioned libX11.so / libcairo.so names that
 # the linker expects. Blood also refuses symlinks inside a package, so copy the
@@ -94,7 +94,7 @@ copy_lib() {
     if ! src=$(find_lib "$versioned"); then
         echo "setup-libs: could not find $versioned for $(uname -m)" >&2
         echo "  install the runtime libraries first, e.g. on Debian/Ubuntu:" >&2
-        echo "    sudo apt install libx11-6 libcairo2" >&2
+        echo "    sudo apt install libx11-6 libxinerama1 libxext6 libcairo2" >&2
         exit 1
     fi
     tmp="$out/.$logical.tmp.$$"
@@ -107,4 +107,5 @@ copy_lib() {
 echo "ScreenGrab: preparing link-time libraries in vendor/lib"
 copy_lib libX11.so libX11.so.6
 copy_lib libXinerama.so libXinerama.so.1
+copy_lib libXext.so libXext.so.6
 copy_lib libcairo.so libcairo.so.2

@@ -119,6 +119,16 @@ pub struct XEvent {
     pub w: [u64; 24] = [0u64; 24]
 }
 
+/// `XRectangle` used by XShapeCombineRectangles.
+@repr(C)
+@derive(Copy)
+pub struct XRectangle {
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+}
+
 /// `XSetWindowAttributes` (all-zero defaults).
 @repr(C)
 pub struct WindowAttrs {
@@ -187,6 +197,7 @@ pub const LEAVE_WINDOW_MASK: i64 = 1 << 5
 pub const POINTER_MOTION_MASK: i64 = 1 << 6
 pub const EXPOSURE_MASK: i64 = 1 << 15
 pub const STRUCTURE_NOTIFY_MASK: i64 = 1 << 17
+pub const FOCUS_CHANGE_MASK: i64 = 1 << 21
 
 /// Event mask permitted for `XGrabPointer`.
 pub const GRAB_POINTER_MASK: u32 = 0x0000_204C
@@ -202,10 +213,13 @@ pub const EVENT_BUTTON_PRESS: i32 = 4
 pub const EVENT_BUTTON_RELEASE: i32 = 5
 pub const EVENT_MOTION_NOTIFY: i32 = 6
 pub const EVENT_LEAVE_NOTIFY: i32 = 8
+pub const EVENT_FOCUS_IN: i32 = 9
+pub const EVENT_FOCUS_OUT: i32 = 10
 pub const EVENT_EXPOSE: i32 = 12
 pub const EVENT_DESTROY_NOTIFY: i32 = 17
 pub const EVENT_MAP_NOTIFY: i32 = 19
 pub const EVENT_CONFIGURE_NOTIFY: i32 = 22
+pub const EVENT_CLIENT_MESSAGE: i32 = 33
 
 pub const BUTTON_LEFT: u32 = 1
 pub const BUTTON_MIDDLE: u32 = 2
@@ -267,6 +281,9 @@ pub extern service X11 {
     fn move_window(d: Display, win: u64, x: i32, y: i32) -> i32 = "XMoveWindow"
     fn raise_window(d: Display, win: u64) -> i32 = "XRaiseWindow"
     fn set_input_focus(d: Display, focus: u64, revert_to: i32, time: u64) -> i32 = "XSetInputFocus"
+    fn intern_atom(d: Display, name: std.ffi.CStr, only_if_exists: i32) -> u64 = "XInternAtom"
+    fn change_property(d: Display, win: u64, property: u64, typ: u64, format: i32, mode: i32, @ptr data: [u8], nelements: i32) -> i32 = "XChangeProperty"
+    fn store_name(d: Display, win: u64, name: std.ffi.CStr) -> i32 = "XStoreName"
     fn create_gc(d: Display, drawable: u64, valuemask: u64, @ptr values: [u64]) -> Option<Gc> = "XCreateGC"
     fn free_gc(d: Display, gc: Gc) -> i32 = "XFreeGC"
     fn create_image(d: Display, visual: Visual, depth: u32, format: i32, offset: i32, @ptr mut data: [u8], w: u32, h: u32, bitmap_pad: i32, bytes_per_line: i32) -> Option<XImageHandle> = "XCreateImage"
@@ -287,6 +304,7 @@ pub extern service X11 {
     fn xinerama_is_active(d: Display) -> i32 = "XineramaIsActive"
     fn xinerama_query_screens(d: Display, mut number: i32) -> Option<XineramaScreens> = "XineramaQueryScreens"
     fn free_screens(screens: XineramaScreens) -> i32 = "XFree"
+    fn shape_combine_rectangles(d: Display, dest: u64, dest_kind: i32, x_off: i32, y_off: i32, @ptr rects: [XRectangle], n_rects: i32, op: i32, ordering: i32) = "XShapeCombineRectangles"
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +356,25 @@ pub fn ev_button(ev: XEvent) -> u32 {
 
 pub fn ev_window(ev: XEvent) -> u64 {
     ev.w[4]
+}
+
+/// Client width/height from a `ConfigureNotify` event (after `event` and
+/// `window`, then x/y, then width/height: word 7).
+pub fn ev_configure_w(ev: XEvent) -> u32 {
+    lo32(ev.w[7])
+}
+
+pub fn ev_configure_h(ev: XEvent) -> u32 {
+    hi32(ev.w[7])
+}
+
+/// `message_type` and first `long` data field from a `ClientMessage` event.
+pub fn ev_message_type(ev: XEvent) -> u64 {
+    ev.w[5]
+}
+
+pub fn ev_client_data0(ev: XEvent) -> u64 {
+    ev.w[7]
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +447,189 @@ pub fn open_window(
     if win == 0u64 {
         return 0u64
     }
+    let cur = X11.create_font_cursor(d, cursor_shape)
+    if cur.raw != 0u64 {
+        let _ = X11.define_cursor(d, win, cur)
+        let _ = X11.free_cursor(d, cur)
+    }
+    let _ = X11.map_window(d, win)
+    win
+}
+
+/// Clips a window to a rounded rectangle of the given radius using the X Shape
+/// extension, so its corners don't leak/square off outside the UI radius.
+pub fn shape_round_window(d: Display, win: u64, w: u32, h: u32, radius: i32) needs { X11 } {
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    if wi < 2 || hi < 2 {
+        return
+    }
+    let half = (if wi < hi { wi } else { hi }) / 2
+    let ri = radius.to_i64()
+    let r = if ri < 0 { 0 } else if ri > half { half } else { ri }
+    let rects: Vec<XRectangle> = []
+    if r > 0 {
+        let rf = r.to_f64()
+        let y: i64 = 0
+        while y < r {
+            let dy = rf - (y.to_f64() + 0.5)
+            let inside = (rf * rf - dy * dy).sqrt()
+            let inset = (rf - inside).round().to_i64()
+            let iw = wi - inset * 2
+            if iw > 0 {
+                rects.push(XRectangle {
+                    x: inset.to_i16(),
+                    y: y.to_i16(),
+                    width: iw.to_u16(),
+                    height: 1u16,
+                })
+            }
+            y += 1
+        }
+        if hi > r * 2 {
+            rects.push(XRectangle {
+                x: 0i16,
+                y: r.to_i16(),
+                width: wi.to_u16(),
+                height: (hi - r * 2).to_u16(),
+            })
+        }
+        let yb: i64 = 0
+        while yb < r {
+            let dy = rf - (yb.to_f64() + 0.5)
+            let inside = (rf * rf - dy * dy).sqrt()
+            let inset = (rf - inside).round().to_i64()
+            let iw = wi - inset * 2
+            if iw > 0 {
+                rects.push(XRectangle {
+                    x: inset.to_i16(),
+                    y: (hi - 1i64 - yb).to_i16(),
+                    width: iw.to_u16(),
+                    height: 1u16,
+                })
+            }
+            yb += 1
+        }
+        if hi <= r * 2 {
+            // Short window: the corner rows already cover it edge to edge.
+        }
+    } else {
+        rects.push(XRectangle { x: 0i16, y: 0i16, width: wi.to_u16(), height: hi.to_u16() })
+    }
+    if rects.len() == 0 {
+        return
+    }
+    let _ = X11.shape_combine_rectangles(d, win, 0, 0, 0, rects.slice(0, rects.len()), rects.len().to_i32(), 0, 0)
+}
+
+fn change_property_values(d: Display, win: u64, property: u64, typ: u64, vals: Vec<u64>) needs { X11 } {
+    let count = vals.len()
+    let bytes: Vec<u8> = Vec.with_capacity(count * 8u64)
+    for v in vals {
+        bytes.push((v & 0xffu64).to_u8())
+        bytes.push(((v >> 8u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 16u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 24u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 32u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 40u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 48u64) & 0xffu64).to_u8())
+        bytes.push(((v >> 56u64) & 0xffu64).to_u8())
+    }
+    let _ = X11.change_property(d, win, property, typ, 32, 0, bytes.slice(0, bytes.len()), count.to_i32())
+}
+
+/// Sets `_NET_WM_WINDOW_OPACITY` (0 transparent .. 0xffffffff opaque) for
+/// compositors such as Mutter/GNOME Shell. Ignored harmlessly elsewhere.
+pub fn set_window_opacity(d: Display, win: u64, atom: u64, opacity: u32) needs { X11 } {
+    let vals: Vec<u64> = []
+    vals.push(opacity.to_u64())
+    change_property_values(d, win, atom, 6u64, vals)
+}
+
+fn change_property_text(d: Display, win: u64, property: u64, typ: u64, text: str) needs { X11 } {
+    let n = text.len()
+    let bytes: Vec<u8> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        bytes.push(text.byte(i))
+    }
+    bytes.push(0u8)
+    let _ = X11.change_property(d, win, property, typ, 8, 0, bytes.slice(0, bytes.len()), bytes.len().to_i32())
+}
+
+/// Opens a normal window-manager-managed window with the metadata GNOME,
+/// Pop Shell and other EWMH window managers need (title, WM_CLASS, PID,
+/// window type and WM_DELETE_WINDOW/close protocol). Unlike an
+/// override-redirect window, the WM can focus, tile, decorate and Alt+Tab it.
+pub fn open_managed_window(
+    d: Display,
+    root: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    event_mask: i64,
+    cursor_shape: u32,
+) -> u64 needs { X11 } {
+    // Match the panel ink background so any pre-paint frame never flashes black.
+    let attrs = WindowAttrs { background_pixel: 0x0016_171cu64, event_mask, override_redirect: 0 }
+    let mask = CW_BACK_PIXEL | CW_EVENT_MASK
+    let win = X11.create_window(d, root, x, y, w, h, 0, 0, INPUT_OUTPUT, 0, mask, mut attrs)
+    if win == 0u64 {
+        return 0u64
+    }
+    // Utility window type: a managed, focusable GNOME window that Pop Shell
+    // keeps floating (only NORMAL windows are tiled). GNOME Shell explicitly
+    // skips its scale-from-center dialog map/destroy animation for UTILITY,
+    // which otherwise looks like a CRT unfolding animation.
+    let wm_type = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_WINDOW_TYPE"), 0)
+    let utility = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_WINDOW_TYPE_UTILITY"), 0)
+    let type_val: Vec<u64> = []
+    type_val.push(utility)
+    change_property_values(d, win, wm_type, 4u64, type_val)
+    // The viewer paints its own header/close button, so skip WM decorations.
+    let motif = X11.intern_atom(d, std.ffi.cstr_static("_MOTIF_WM_HINTS"), 0)
+    let hints: Vec<u64> = []
+    hints.push(2u64)
+    hints.push(0u64)
+    hints.push(0u64)
+    hints.push(0u64)
+    hints.push(0u64)
+    change_property_values(d, win, motif, motif, hints)
+    // Titles: WM_NAME for legacy ICCCM and _NET_WM_NAME/UTF8_STRING for GNOME.
+    let title = "ScreenGrab history"
+    shape_round_window(d, win, w, h, 16)
+    let _ = X11.store_name(d, win, std.ffi.cstr_static("ScreenGrab history"))
+    let net_name = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_NAME"), 0)
+    let utf8 = X11.intern_atom(d, std.ffi.cstr_static("UTF8_STRING"), 0)
+    change_property_text(d, win, net_name, utf8, title)
+    // WM_CLASS matches packaging/screengrab.desktop and StartupWMClass.
+    let wm_class = X11.intern_atom(d, std.ffi.cstr_static("WM_CLASS"), 0)
+    let cls_name = "screengrab"
+    let cls_app = "ScreenGrab"
+    let cls_bytes: Vec<u8> = []
+    for i in 0..cls_name.len() {
+        cls_bytes.push(cls_name.byte(i))
+    }
+    cls_bytes.push(0u8)
+    for i in 0..cls_app.len() {
+        cls_bytes.push(cls_app.byte(i))
+    }
+    cls_bytes.push(0u8)
+    let _ = X11.change_property(d, win, wm_class, 31u64, 8, 0, cls_bytes.slice(0, cls_bytes.len()), cls_bytes.len().to_i32())
+    // _NET_WM_PID lets the Shell associate the X window with this process.
+    let pid_atom = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_PID"), 0)
+    let pid_vals: Vec<u64> = []
+    pid_vals.push(std.os.current_pid().to_u64())
+    change_property_values(d, win, pid_atom, 6u64, pid_vals)
+    // Advertise WM_DELETE_WINDOW so Alt+F4 / the WM close button cancel cleanly.
+    let wm_protocols = X11.intern_atom(d, std.ffi.cstr_static("WM_PROTOCOLS"), 0)
+    let wm_delete = X11.intern_atom(d, std.ffi.cstr_static("WM_DELETE_WINDOW"), 0)
+    let proto_vals: Vec<u64> = []
+    proto_vals.push(wm_delete)
+    change_property_values(d, win, wm_protocols, 4u64, proto_vals)
+    // Start transparent; the viewer ramps this up after its first frame.
+    let opacity_atom = X11.intern_atom(d, std.ffi.cstr_static("_NET_WM_WINDOW_OPACITY"), 0)
+    set_window_opacity(d, win, opacity_atom, 0u32)
     let cur = X11.create_font_cursor(d, cursor_shape)
     if cur.raw != 0u64 {
         let _ = X11.define_cursor(d, win, cur)

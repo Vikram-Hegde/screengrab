@@ -51,8 +51,8 @@ pub const WEIGHT_BOLD: i32 = 1
 pub const FILTER_NEAREST: i32 = 2
 pub const FILTER_BILINEAR: i32 = 3
 pub const FILTER_GOOD: i32 = 4
-// cairo_extend_t
-pub const EXTEND_NONE: i32 = 1
+// cairo_extend_t (NONE=0, REPEAT=1, REFLECT=2, PAD=3)
+pub const EXTEND_NONE: i32 = 0
 
 pub extern service Cr {
     fn image_surface_for_data(@ptr mut data: [u8], format: i32, w: i32, h: i32, stride: i32) -> Surface = "cairo_image_surface_create_for_data"

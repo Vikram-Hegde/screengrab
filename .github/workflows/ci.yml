@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang dpkg-dev libx11-6 libxinerama1 libcairo2 xvfb ffmpeg
+          sudo apt-get install -y clang dpkg-dev libx11-6 libxinerama1 libxext6 libcairo2 xvfb ffmpeg
 
       - name: Install Blood
         run: |
