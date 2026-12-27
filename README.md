@@ -53,10 +53,9 @@ To start a capture from the keyboard, bind `screengrab area` in your desktop set
 that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE and Xfce have
 similar panels.
 
-Other make targets: `make test` runs the 43 tests, `make check` and `make lint` run the compiler
-checks and linter, and `make dev` builds a debug binary with `dbg()` output. Pushing a tag such as
-`v0.1.0` runs the release workflow, which tests both architectures, builds the `.deb` and tarball
-for amd64 and arm64, and attaches them with checksums to a GitHub release.
+Other targets: `make test` (43 tests), `make check`, `make lint`, and `make dev` (debug binary).
+Pushing a tag such as `v0.1.0` runs the release workflow, which tests amd64 and arm64, builds the
+`.deb` and tarball for both, and attaches them with checksums to a GitHub release.
 
 ## Usage
 
@@ -170,13 +169,12 @@ screengrab record --region 200,150,640,480 --fps 30 --duration 10 --save clip.mp
 
 `--stdout` writes only PNG bytes to stdout and sends status lines and errors to stderr, so it
 pipes cleanly. Default file names get `-2`, `-3` and so on rather than overwriting an older
-capture; an explicit `--save PATH` is written as given. Each command exits when its capture is
-done and leaves no daemon behind. Exit codes are `0` for success, `1` for a runtime failure, `2`
-for bad arguments or a missing display, and `130` when a countdown is cancelled.
+capture; an explicit `--save PATH` is written as given. Each command exits when done and leaves
+no daemon behind. Exit codes are `0` for success, `1` for a runtime failure, `2` for bad
+arguments or a missing display, and `130` when a countdown is cancelled.
 
 The X server must use a 32-bit BPP, 24-bit depth TrueColor visual. 16-bit and 30-bit layouts are
-rejected with an error. Under Xephyr, releasing a drag picks the region at once, which is how
-the test suite and demo images were made.
+rejected with an error.
 
 **Wayland:** ScreenGrab talks to X11 directly. On a native Wayland session it only sees XWayland
 windows and cannot capture the whole desktop, so use an X11/Xorg session for full-screen
@@ -197,18 +195,14 @@ holds the path used by bare `screengrab pin`, and `last-region` holds `x y w h` 
 
 ## Project layout
 
-- `src/main.blood` and `src/cli.blood`: entry point and argument parser.
-- `src/x11.blood` and `src/cairo.blood`: FFI declarations for Xlib, Xinerama and Cairo.
-- `src/gfx.blood`: the `Canvas` wrapper around a Cairo image surface.
-- `src/icons.blood` and `src/icon_data.blood`: Phosphor icons drawn as Cairo paths.
-- `src/image_ops.blood` and `src/capture.blood`: bitmaps, PNG encoding, pixelation, screen and
-  window capture.
-- `src/annotations.blood`, `src/edit.blood` and `src/selection.blood`: tool rendering, Select-tool
-  geometry and capture-area handles.
-- `src/overlay.blood` and `src/editor.blood`: the region picker, editor, toolbar and help cards.
-- `src/window.blood`, `src/pin.blood`, `src/notify.blood` and `src/record.blood`: windows,
+- `src/main.blood`, `src/cli.blood`: entry point and argument parser.
+- `src/x11.blood`, `src/cairo.blood`, `src/gfx.blood`: FFI bindings and the Cairo `Canvas`.
+- `src/image_ops.blood`, `src/capture.blood`: bitmaps, PNG, pixelation, screen and window capture.
+- `src/annotations.blood`, `src/edit.blood`, `src/selection.blood`: tools, Select geometry, handles.
+- `src/overlay.blood`, `src/editor.blood`: region picker, editor, toolbar and help cards.
+- `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood`: windows, pins,
   notifications and ffmpeg commands.
-- `src/state.blood`: paths, history, naming and clipboard handoff.
+- `src/state.blood`, `src/icons.blood`, `src/icon_data.blood`: state, history and icons.
 - `src/tests.blood`: 43 tests. `make lint` reports 0 findings.
 
 Xlib and Cairo are called directly from Blood; there is no C wrapper. `src/x11.blood` mirrors the
@@ -235,5 +229,4 @@ API.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE). The Phosphor icons are also MIT; their license is in
-`assets/phosphor/LICENSE`.
+MIT. See [`LICENSE`](LICENSE). Phosphor Icons are MIT too; license in `assets/phosphor/LICENSE`.
