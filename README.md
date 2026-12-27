@@ -196,15 +196,8 @@ State files: `history.tsv` (saved captures), `last-capture` (path for bare `scre
 Design notes: no C shim (Xlib/Cairo structs mirrored with `@repr(C)` in Blood); software rendering
 everywhere: little-endian BGRX/ARGB32 flows from `XGetImage` → `Bitmap` → `Canvas` → `XPutImage`
 → PNG; override-redirect windows need no window-manager cooperation and the overlay is mapped after
-the screen is grabbed, so it never appears in its own capture.
-
-## Tests
-
-`make test` runs 43 tests covering geometry, selection and shape-tied Select-tool math, annotation
-edit/flatten, monitor resolution and toolbar placement, CSD window trimming and drag snapping, CLI
-parsing, bitmap/PNG round-trips, pixelation, Shift constraints, Cairo canvas and icon rendering,
-and GVariant quoting. `make lint` reports 0 findings. Demo images are captured under Xephyr from
-the Field Notes desktop in `docs/demo-scene.html`.
+the screen is grabbed, so it never appears in its own capture. Demo images are captured under
+Xephyr from the Field Notes desktop in `docs/demo-scene.html`.
 
 ## Limitations
 
