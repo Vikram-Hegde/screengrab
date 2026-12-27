@@ -27,7 +27,7 @@ a `.deb` for Debian and Ubuntu on amd64 or arm64, and a `.tar.gz` with the binar
 icon and docs. To install a downloaded package:
 
 ```sh
-sudo apt install ./screengrab_0.1.1_amd64.deb
+sudo apt install ./screengrab_0.2.0_amd64.deb
 ```
 
 The `.deb` depends on `libx11-6`, `libxinerama1` and `libcairo2`, and recommends `xclip` and
@@ -49,12 +49,13 @@ make dist          # builds dist/screengrab_<version>_<arch>.deb, tarball and SH
 not follow symlinks inside a package) and fetches the locked `image` package with `blood pkg
 fetch`. Set `PREFIX` if you want to install somewhere other than your home directory.
 
-To start a capture from the keyboard, bind `screengrab area` in your desktop settings. In GNOME
-that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE and Xfce have
-similar panels.
+To start a capture or open the history viewer from the keyboard, bind `screengrab area` and
+`screengrab history --pick` in your desktop settings. In GNOME that is Settings, Keyboard, Custom
+Shortcuts; `Super+Shift+X` and `Super+Shift+G` work well (the installer cannot set these
+automatically for every desktop). KDE and Xfce have similar panels.
 
-Other targets: `make test` (78 tests), `make check`, `make lint`, and `make dev` (debug binary).
-Pushing a tag such as `v0.1.1` runs the release workflow, which tests amd64 and arm64, builds the
+Other targets: `make test` (109 tests), `make check`, `make lint`, and `make dev` (debug binary).
+Pushing a tag such as `v0.2.0` runs the release workflow, which tests amd64 and arm64, builds the
 `.deb` and tarball for both, and attaches them with checksums to a GitHub release.
 
 ## Usage
@@ -133,22 +134,29 @@ Useful keys while drawing or editing:
 - `?` or `F1` shows the shortcut card. Right-click drops a draft stroke or cancels.
 
 **Select tool and capture area.** Clicking an annotation with `V` selects its real outline
-instead of a box around it. Drag the shape to move it, drag a handle to resize it, press
-`Delete` or `Backspace` to remove it, and use `1` to `8` or `[` `]` to restyle it. Arrow keys
-nudge the selection by one pixel, or ten with `Shift`.
+instead of a box around it. Drag the shape to move it, drag a handle to resize it, click the
+small × button beside its type label (or press `Delete` / `Backspace`) to remove it, and use
+`1` to `8` or `[` `]` to restyle it. Arrow keys nudge the selection by one pixel, or ten with
+`Shift`.
 
-With nothing selected, the capture area shows blue handles of its own. Drag inside the area to
-move it, or drag a border handle to resize it; the image is cropped again from the original
-screen grab and snapping guides line it up with monitor/window edges. Arrow keys move the area
-and `Alt` plus arrow keys resize its right and bottom edges. Annotations stay attached to the
-pixels they were drawn over, and undo covers area changes as well.
+The capture area always shows its blue resize handles, in every tool. Drag a border handle from
+any tool to resize it (hold `Shift` for symmetric resizing); the image is cropped again from the
+original screen grab and snapping guides line it up with monitor/window edges. With the Select
+tool active and nothing selected, Arrow keys move the area and `Alt` plus arrow keys resize its
+right and bottom edges. Annotations stay attached to the pixels they were drawn over, and undo
+covers area changes as well.
 
 **Pinned images.** Pinning opens a borderless window showing the PNG. Drag it with the left mouse
 button; right-click, middle-click, `Esc` or `Q` closes it. While a pin is focused, `C` copies the
 image, `S` saves a copy, `P` copies its source path, `+`/`-` or the mouse wheel zoom, and `0`
 resets zoom. `screengrab pin FILE` works with PNG, JPEG, GIF, WebP, BMP, QOI and PPM files. With no
-file argument it pins the most recent save. `screengrab history --pick [N]` opens a thumbnail grid
-of recent saves and pins the chosen one (arrows choose, `Enter`/click pins, `Esc` cancels).
+file argument it pins the most recent save. Copies and pins also get a private copy under the
+state `history/` folder so they appear in history even without saving to Pictures.
+`screengrab history --pick [N]` opens a history viewer
+over the current screen: a scrollable thumbnail rail on the left, a large preview on the right, and
+quick actions for the selected capture. `↑`/`↓` or the mouse wheel scroll and select, `Enter`/`P`
+or the Pin button pins it, `C` copies the image, `O` opens it externally, `Y` copies its file path,
+`Delete` removes the history entry (the file stays on disk), and `Esc`/right-click closes.
 
 **Recording.** `screengrab record` shows the same region picker, then passes the rectangle to
 `ffmpeg -f x11grab`. Without `--duration` it records until `Ctrl+C`. GIF output is converted in a
@@ -208,10 +216,10 @@ holds the path used by bare `screengrab pin`, and `last-region` holds `x y w h` 
 - `src/x11.blood`, `src/cairo.blood`, `src/gfx.blood`: FFI bindings and the Cairo `Canvas`.
 - `src/image_ops.blood`, `src/blur.blood`, `src/capture.blood`: bitmaps, PNG, pixelation, blur, screen and window capture.
 - `src/annotations.blood`, `src/edit.blood`, `src/selection.blood`, `src/snap.blood`: tools, Select geometry, handles and magnetic snapping.
-- `src/overlay.blood`, `src/editor.blood`, `src/history_picker.blood`: region picker, editor, toolbar, help cards and history browser.
+- `src/overlay.blood`, `src/editor.blood`, `src/history_picker.blood`: region picker, editor, toolbar, help cards and history viewer.
 - `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood`: windows, pins, notifications and ffmpeg commands.
 - `src/state.blood`, `src/icons.blood`, `src/icon_data.blood`: state, history and icons.
-- `src/tests*.blood`: 105 tests. `make lint` reports 0 findings.
+- `src/tests*.blood`: 109 tests. `make lint` reports 0 findings.
 
 Xlib and Cairo are called directly from Blood; there is no C wrapper. `src/x11.blood` mirrors the
 few C structs it reads with `@repr(C)`. All drawing happens in software into an ARGB32 buffer:

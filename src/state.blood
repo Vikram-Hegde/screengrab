@@ -189,6 +189,22 @@ pub fn save_png(path: str, png: Vec<u8>, w: u64, h: u64) -> str needs { std.sys.
     path.clone()
 }
 
+/// Persists a copy-only/pin-only capture under the app state's private
+/// `history/` folder and records it in `history.tsv`, so copied and pinned
+/// screenshots show up in the history viewer without cluttering Pictures.
+pub fn record_history_image(png: [u8], w: u64, h: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = state_path_join(state_dir(), "history")
+    let path = unique_path(state_path_join(dir, default_file_name()))
+    let data: Vec<u8> = Vec.with_capacity(png.len())
+    for i in 0..png.len() {
+        data.push(png[i])
+    }
+    let saved = try { save_png(path, data, w, h)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(saved)
+}
+
 fn parse_i64_opt(v: str) -> Option<i64> {
     try { .Some(std.num.parse_i64(v)?) } catch {
         std.Overflow { .. } => .None,
@@ -239,6 +255,54 @@ pub fn load_last_region() -> Option<Rect> needs { std.sys.Fs, std.sys.Env } {
     .Some(Rect.new(x, y, w, h))
 }
 
+/// Opens `path` with `$SCREENGRAB_OPEN_CMD` (the command receives the path) or
+/// `xdg-open`. Shared by the editor and the history viewer.
+pub fn open_path_external(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = match std.sys.Env.var("SCREENGRAB_OPEN_CMD") {
+        .Some(prog) => std.sys.shell_command("\"$prog\" \"$path\""),
+        .None => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, path)
+            c
+        },
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Removes every history row pointing at `path` (the file itself is kept).
+pub fn remove_history_entry(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = state_dir()
+    let file = state_path_join(dir, "history.tsv")
+    let lock = state_path_join(dir, "history.lock")
+    try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive, { =>
+            let text = std.sys.Fs.read_text(file) ?? ""
+            let out = std.bytes.Bytes.new()
+            for line in text.lines() {
+                let parts = line.split("\t")
+                let same = parts.len() >= 3 && parts[2] == path
+                if !same && line.trim().len() > 0 {
+                    out.push_str(line)
+                    out.push_byte('\n')
+                }
+            }
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(out.into_str_lossy()))?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Copies UTF-8 text to the X11 CLIPBOARD selection through `xclip`, using the
 /// same private scratch-file lifecycle as [[copy_png]].
 pub fn copy_text(text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -274,7 +338,7 @@ pub fn copy_text(text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 /// 0600, `O_EXCL`, unpredictable name from the OS entropy source, never a
 /// pre-existing or planted path) and it is unlinked on every exit, including a
 /// missing or failing `xclip`.
-pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn copy_png(png: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let tf = try { std.fs_ops.TempFile.create("screengrab-clip-")? } catch {
         std.sys.IoError { .. } => return false,
     }

@@ -60,12 +60,8 @@ fn display_failed() -> u8 needs { std.sys.Stdio } {
 fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, X11, Cr, std.Unsafe } {
     let lines = history_lines(opts.history_n)
     if opts.history_pick {
-        if lines.len() == 0 {
-            out("No captures saved yet.\n")
-            return 0u8
-        }
         let paths: Vec<str> = []
-        let limit = if lines.len() > 12u64 { 12u64 } else { lines.len() }
+        let limit = if lines.len() > 40u64 { 40u64 } else { lines.len() }
         for i in 0..limit {
             let line = lines[lines.len() - 1u64 - i]
             let parts = line.split("\t")
@@ -76,14 +72,10 @@ fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
                 }
             }
         }
-        if paths.len() == 0 {
-            out("No capture files found on disk.\n")
-            return 0u8
-        }
         let .Some(screen) = open_screen() else { return display_failed() }
         let chosen = pick_history(screen, paths)
         let rc = match chosen {
-            .Some(i) => pin_file(screen, paths[i].clone()),
+            .Some(path) => pin_file(screen, path),
             .None => 0u8,
         }
         close_screen(screen)
@@ -280,9 +272,9 @@ fn finish_capture(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) 
             if opts.print_geometry { out("${w}x${h}+${x}+${y}\n") }
             0u8
         },
-        EditorResult.Pinned { image, x, y } => {
+        EditorResult.Pinned { image, x, y, path } => {
             if opts.print_geometry { out("${image.w}x${image.h}+${x}+${y}\n") }
-            run_one_pin(screen, move PinItem { image, x, y, path: "" })
+            run_one_pin(screen, move PinItem { image, x, y, path })
         },
     }
 }
@@ -300,7 +292,7 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
     let png: Vec<u8> = []
     let saved_path = ""
     let copied = false
-    if do_copy || do_save || stream {
+    if do_copy || do_save || stream || do_pin {
         png = try { base.duplicate().encode_png()? } catch {
             image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
                 err("screengrab: could not encode the capture")
@@ -335,6 +327,10 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
             }
         }
     }
+    let history_path = saved_path.clone()
+    if !do_save && (copied || do_pin) {
+        history_path = record_history_image(png, w, h) ?? ""
+    }
     if !stream && !opts.no_notify {
         if copied && saved_path.len() > 0 {
             notify_or_toast(screen, .Some(area), true, "Saved & copied", saved_path)
@@ -345,7 +341,7 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
         }
     }
     if do_pin {
-        let pin_rc = run_one_pin(screen, move PinItem { image: base.duplicate(), x: area.x.to_i32(), y: area.y.to_i32(), path: saved_path.clone() })
+        let pin_rc = run_one_pin(screen, move PinItem { image: base.duplicate(), x: area.x.to_i32(), y: area.y.to_i32(), path: history_path.clone() })
         if pin_rc != 0u8 { rc = pin_rc }
     }
     rc

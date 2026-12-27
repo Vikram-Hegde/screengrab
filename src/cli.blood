@@ -38,7 +38,7 @@ pub struct Options {
 }
 
 pub fn version_text() -> str {
-    "screengrab 0.1.1"
+    "screengrab 0.2.0"
 }
 
 pub fn usage_text() -> str {
@@ -90,9 +90,9 @@ EDITOR SHORTCUTS
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y Undo / Redo (annotations and capture-area changes)
   A Arrow  L Line  R Rect  O Ellipse  P Pencil  M Marker  T Text  N Number  B Censor  U Blur
   V Select                       Click an annotation's drawn shape to select it; drag to move; handles resize
-                                 Del / Backspace deletes it; 1-8 / [ ] restyle it
+                                 × button or Del / Backspace deletes it; 1-8 / [ ] restyle it
                                  Drag empty space inside the area → move the capture area
-                                 Drag blue border handles → resize the capture area (Shift: symmetric)
+                                 Drag blue border handles → resize the capture area in any tool (Shift: symmetric)
                                  Arrows: move selection, or area when nothing is selected (Shift: 10 px)
                                  Alt+Arrows: resize area edge when nothing is selected (Shift: 10 px)
   Tab / Shift+Tab                Next / previous tool

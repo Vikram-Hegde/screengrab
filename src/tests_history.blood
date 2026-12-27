@@ -1,4 +1,4 @@
-/// Pure tests for the history picker layout and path helpers.
+/// Pure tests for the history viewer layout, scrolling and action hit-testing.
 namespace screengrab
 
 test "history picker basename strips directories" {
@@ -7,32 +7,42 @@ test "history picker basename strips directories" {
     assert path_basename("/a/b/") == ""
 }
 
-test "history picker layout keeps cards inside the monitor and hit-tests them" {
-    let ui = Rect.new(1920, 0, 1280, 720)
-    // Ten entries lay out as 4 columns x 3 rows, newest-first grid.
-    let lay = picker_layout(10u64, ui)
-    assert lay.cols == 4u64 && lay.rows == 3u64
-    let r0 = picker_card_rect(lay, 0)
-    let r9 = picker_card_rect(lay, 9u64)
-    assert r0.x >= ui.x && r9.x + r9.w <= ui.right()
-    assert r0.y >= ui.y && r9.y + r9.h <= ui.bottom()
-    // Row/column mapping.
-    let r4 = picker_card_rect(lay, 4u64)
-    assert r4.x == r0.x && r4.y > r0.y
-    let r5 = picker_card_rect(lay, 5u64)
-    assert r5.x > r0.x && r5.y == r4.y
-    // Hit test inside and outside cards.
-    let cx = r5.x + r5.w / 2
-    let cy = r5.y + r5.h / 2
-    match picker_index_at(lay, 10u64, cx, cy) {
-        .Some(i) => assert i == 5u64,
+test "history viewer layout fits the monitor and lays out rail and actions" {
+    let ui = Rect.new(0, 0, 1920, 1080)
+    let lay = picker_layout(ui)
+    assert lay.panel.x >= ui.x && lay.panel.right() <= ui.right()
+    assert lay.panel.y >= ui.y && lay.panel.bottom() <= ui.bottom()
+    assert lay.rail.x >= lay.panel.x && lay.rail.right() < lay.preview.x
+    assert lay.preview.right() <= lay.panel.right()
+    assert lay.rail.bottom() <= lay.footer.y
+    // Ten rows of 86px leave several visible rows in the rail.
+    assert picker_visible_rows(lay) >= 4u64
+    let r0 = picker_row_rect(lay, 0)
+    let r1 = picker_row_rect(lay, 1u64)
+    assert r1.y > r0.y && r0.x == r1.x
+    assert picker_hit_row(lay, 0u64, 10u64, r1.x + r1.w / 2, r1.y + r1.h / 2) is .Some(1u64)
+    // Scrolled hit test maps visible row 0 to absolute index 4.
+    let hi = picker_hit_row(lay, 4u64, 10u64, r0.x + r0.w / 2, r0.y + r0.h / 2)
+    match hi {
+        .Some(i) => assert i == 4u64,
         .None => assert false,
     }
-    assert picker_index_at(lay, 10u64, ui.x, ui.y) is .None
-    // Small counts shrink to one row and clamp to available width.
-    let small = picker_layout(2u64, Rect.new(0, 0, 360, 240))
-    assert small.cols == 2u64 && small.rows == 1u64
-    let s0 = picker_card_rect(small, 0)
-    let s1 = picker_card_rect(small, 1u64)
-    assert s0.x >= 0 && s1.x + s1.w <= 360
+    // Action buttons are inside the footer and hit-testable.
+    let acts = picker_actions()
+    assert acts.len() == 5u64
+    let a0 = picker_action_rect(lay, 0)
+    let a4 = picker_action_rect(lay, 4u64)
+    assert a0.x >= lay.footer.x && a4.right() <= lay.footer.right()
+    assert picker_action_at(lay, a0.x + a0.w / 2, a0.y + a0.h / 2) is .Some(.Copy)
+    assert picker_action_at(lay, a4.x + a4.w / 2, a4.y + a4.h / 2) is .Some(.Remove)
+    assert picker_action_at(lay, lay.rail.x, lay.rail.y) is .None
+}
+
+test "history viewer scroll selection stays visible and clamps at ends" {
+    // 40 entries, 6 visible rows.
+    assert picker_ensure_visible(0u64, 5u64, 6u64, 40u64) == 0u64
+    assert picker_ensure_visible(10u64, 0u64, 6u64, 40u64) == 5u64
+    assert picker_ensure_visible(39u64, 0u64, 6u64, 40u64) == 34u64
+    assert picker_ensure_visible(3u64, 99u64, 6u64, 10u64) == 3u64
+    assert picker_ensure_visible(0u64, 2u64, 6u64, 3u64) == 0u64
 }

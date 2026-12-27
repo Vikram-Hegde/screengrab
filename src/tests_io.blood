@@ -120,6 +120,25 @@ test "history stays append-only and is capped by save_png" {
     }
 }
 
+test "record_history_image stores copy/pin captures under the state history folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        let png = [137u8, 80u8, 78u8, 71u8]
+        let .Some(path) = record_history_image(png, 12u64, 34u64) else { assert false; return }
+        assert path.starts_with("/state/screengrab/history/Screenshot_")
+        assert path.ends_with(".png")
+        let stored = std.sys.Fs.read(path)?
+        assert stored.len() == 4u64 && stored[0] == 137u8
+        let lines = history_lines(10u64)
+        assert lines.len() == 1u64
+        assert lines[0].contains("12 × 34") && lines[0].ends_with(path)
+        match last_saved() {
+            .Some(p) => assert p == path,
+            .None => assert false,
+        }
+    }
+}
+
 test "history_lines keeps its oldest-first output shape" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
         std.sys.Env.Test.set("XDG_STATE_HOME", "/state")

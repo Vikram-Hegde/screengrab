@@ -427,6 +427,48 @@ test "colour picker state, sampling and custom colour selection" {
     assert e.canvas is .Idle
 }
 
+test "selected annotation has a clickable mouse delete button" {
+    provide { Cr } {
+        let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+        e.tool = .Select
+        let a = editor_test_rect(50.0, 50.0, 80.0, 40.0)
+        e.annotations.push(a.duplicate())
+        e.sel_idx = .Some(0)
+        let c = Canvas.new(300, 200)
+        let lr = selection_label_rect(c, a, 0.0, 0.0)
+        let dr = selection_delete_rect(c, a, 0.0, 0.0)
+        assert dr.x == lr.right() + 6 && dr.w == 24 && dr.h == 22
+        let cx = dr.x + dr.w / 2
+        let cy = dr.y + dr.h / 2
+        assert selection_delete_hit(e, c, cx, cy)
+        assert !selection_delete_hit(e, c, lr.x + 2, lr.y + 2)
+        // The delete button only exists for the Select tool.
+        e.tool = .Rect
+        assert !selection_delete_hit(e, c, cx, cy)
+        // Clicking it removes the selected annotation via delete_selected.
+        e.tool = .Select
+        delete_selected(mut e)
+        assert e.annotations.len() == 0u64 && e.sel_idx is .None
+        c.release()
+    }
+}
+
+test "capture-area handles resize from any drawing tool" {
+    let e = editor_test_editor(Rect.new(100, 100, 200, 100))
+    e.tool = .Rect
+    // Pressing the top-left capture handle with the Rect tool active starts
+    // an area resize instead of a draft.
+    press_canvas(mut e, 100, 100, true)
+    assert e.canvas is .Selecting(.ResizeArea) && e.edit_handle is .TL
+    let _ = motion_select(mut e, 80, 80, DragMods { snap: false, symmetric: false })
+    assert e.area.x == 80 && e.area.y == 80 && e.area.w == 220 && e.area.h == 120
+    release_select(mut e, 80, 80, DragMods { snap: false, symmetric: false })
+    assert e.canvas is .Idle && e.tool is .Rect
+    // A press inside the region still starts the Rect draft as usual.
+    press_canvas(mut e, 200, 150, true)
+    assert e.canvas is .Drafting
+}
+
 test "shift-drag area resize mirrors the opposite handle" {
     let e = editor_test_editor(Rect.new(100, 100, 100, 100))
     e.canvas = .Selecting(.ResizeArea)
