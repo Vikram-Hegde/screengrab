@@ -31,6 +31,9 @@ host_triplet() {
         aarch64|arm64) echo "aarch64-linux-gnu" ;;
         i?86) echo "i386-linux-gnu" ;;
         armv7*|armhf) echo "arm-linux-gnueabihf" ;;
+        ppc64le|ppc64el) echo "powerpc64le-linux-gnu" ;;
+        s390x) echo "s390x-linux-gnu" ;;
+        riscv64) echo "riscv64-linux-gnu" ;;
         *) echo "none" ;;
     esac
 }
@@ -74,7 +77,7 @@ find_lib() {
         triplet=$(host_triplet)
         path=$(ldconfig -p 2>/dev/null | awk -v n="$versioned" -v t="$tag" -v d="$triplet" '
             $1 != n { next }
-            index($0, "," t ")") > 0 { print $NF; exit }
+            index(tolower($0), "," tolower(t) ")") > 0 { print $NF; exit }
             index($NF, d) > 0 { print $NF; exit }
         ')
         if [ -n "${path:-}" ] && [ -e "$path" ]; then

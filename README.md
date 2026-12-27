@@ -27,7 +27,7 @@ a `.deb` for Debian and Ubuntu on amd64 or arm64, and a `.tar.gz` with the binar
 icon and docs. To install a downloaded package:
 
 ```sh
-sudo apt install ./screengrab_0.1.0_amd64.deb
+sudo apt install ./screengrab_0.1.1_amd64.deb
 ```
 
 The `.deb` depends on `libx11-6`, `libxinerama1` and `libcairo2`, and recommends `xclip` and
@@ -54,7 +54,7 @@ that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE an
 similar panels.
 
 Other targets: `make test` (78 tests), `make check`, `make lint`, and `make dev` (debug binary).
-Pushing a tag such as `v0.1.0` runs the release workflow, which tests amd64 and arm64, builds the
+Pushing a tag such as `v0.1.1` runs the release workflow, which tests amd64 and arm64, builds the
 `.deb` and tarball for both, and attaches them with checksums to a GitHub release.
 
 ## Usage

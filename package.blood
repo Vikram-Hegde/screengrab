@@ -1,6 +1,6 @@
 Package {
     name: "screengrab"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "screengrab.main"
     src: "src"
     deps: [Dep { name: "image", source: .Blood }]

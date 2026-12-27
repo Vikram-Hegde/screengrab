@@ -20,25 +20,76 @@ pub fn x11grab_input(disp: str, r: Rect) -> str {
     }
 }
 
-/// Runs one ffmpeg command and returns `(exit_code, error_detail)`. The caller
-/// decides whether to surface the detail (an interrupted MP4 finalises cleanly
-/// despite ffmpeg's non-zero exit status).
-fn run_ffmpeg(cmd: std.sys.Command) -> (u8, str) needs { std.sys.Process } {
-    try {
-        let out = std.sys.Process.run(cmd)?
-        match out.status {
-            std.sys.Exit.Code { code } => {
-                let detail = if code != 0u8 { out.stderr.trim().clone() } else { "" }
-                (code, detail)
-            },
-            _ => (1u8, out.stderr.trim().clone()),
-        }
+/// Runs one ffmpeg command while watching `watcher` for SIGINT/SIGTERM.
+/// Returns `(exit_code, error_detail, interrupted, normal_exit)`.
+///
+/// ffmpeg is spawned in its own process group, so the terminal no longer
+/// delivers Ctrl+C to it directly. A received signal is forwarded once to the
+/// child so it finalises its output, and the loop waits for it to exit. The
+/// caller decides whether to surface the detail (an interrupted MP4 finalises
+/// cleanly despite ffmpeg's non-zero exit status).
+fn run_ffmpeg(cmd: std.sys.Command, watcher: std.sys.SignalWatcher) -> (u8, str, bool, bool) needs { std.sys.Process, std.sys.Signals } {
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
-        std.sys.IoError { .. } => (1u8, "screengrab: could not run ffmpeg (is it installed?)"),
-        std.sys.Nonzero { output } => {
-            (1u8, "${output.stderr.trim()}\nscreengrab: ffmpeg failed. Check --fps/--duration and that DISPLAY is valid.")
-        },
+        std.sys.IoError { .. } => return (1u8, "screengrab: could not run ffmpeg (is it installed?)", false, false),
     }
+    let pid = child.pid().to_u64()
+    let interrupted = false
+    let forwarded = false
+    let err_bytes = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None {
+        // Drain stderr opportunistically (zero-timeout poll; TimedOut just
+        // means nothing is ready yet) so a chatty ffmpeg cannot block on a
+        // full pipe while we wait for it.
+        let drained = try {
+            let _ = child.read_stderr_within(mut err_bytes, 0u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = drained
+        let sig: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, .Some(25_000_000u64)) ?? .None
+        match sig {
+            .Some(s) => {
+                interrupted = true
+                if !forwarded {
+                    forwarded = true
+                    let forwarded_ok = try {
+                        std.sys.Process.kill(pid, s.number())?
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false,
+                    }
+                    let _ = forwarded_ok
+                }
+            },
+            .None => {},
+        }
+        let waited: Option<std.sys.Exit> = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+        }
+        exit = waited
+    }
+    let out = try {
+        child.close()?
+    } catch {
+        std.sys.IoError { .. } => return (1u8, "", interrupted, false),
+    }
+    err_bytes.push_str(out.stderr)
+    let stderr = err_bytes.into_str_lossy()
+    let normal_exit = out.status is std.sys.Exit.Code { .. }
+    let raw_code = match out.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 1u8,
+    }
+    let ok = raw_code == 0u8 && normal_exit
+    let code = if ok { 0u8 } else { 1u8 }
+    let detail = if ok { "" } else { stderr.trim().clone() }
+    (code, detail, interrupted, normal_exit)
 }
 
 /// One-pass MP4 capture of the region into `capture_path`.
@@ -49,7 +100,8 @@ fn record_mp4(
     fps: u64,
     duration: u64,
     input: str,
-) -> (u8, str) needs { std.sys.Process } {
+    watcher: std.sys.SignalWatcher,
+) -> (u8, str, bool, bool) needs { std.sys.Process, std.sys.Signals } {
     let cmd = std.sys.command("ffmpeg")
     std.sys.arg(mut cmd, "-hide_banner")
     std.sys.arg(mut cmd, "-loglevel")
@@ -85,12 +137,12 @@ fn record_mp4(
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, "mp4")
     std.sys.arg(mut cmd, capture_path)
-    run_ffmpeg(cmd)
+    run_ffmpeg(cmd, watcher)
 }
 
 /// Second palettegen/paletteuse pass that turns `scratch` into a GIF at
 /// `final_path`.
-fn convert_gif(scratch: str, final_path: str, fps: u64) -> (u8, str) needs { std.sys.Process } {
+fn convert_gif(scratch: str, final_path: str, fps: u64, watcher: std.sys.SignalWatcher) -> (u8, str, bool, bool) needs { std.sys.Process, std.sys.Signals } {
     let gfps = if fps > 12u64 { 12u64 } else { fps }
     let conv = std.sys.command("ffmpeg")
     std.sys.arg(mut conv, "-hide_banner")
@@ -106,7 +158,7 @@ fn convert_gif(scratch: str, final_path: str, fps: u64) -> (u8, str) needs { std
     std.sys.arg(mut conv, "-f")
     std.sys.arg(mut conv, "gif")
     std.sys.arg(mut conv, final_path)
-    run_ffmpeg(conv)
+    run_ffmpeg(conv, watcher)
 }
 
 /// Records `area` to `output` (or a default file) with ffmpeg. Returns the
@@ -163,7 +215,7 @@ priv fn record_region(
     // Watch SIGINT/SIGTERM so Ctrl+C lets ffmpeg finalise the MP4 instead of
     // killing this process before it can report and notify the saved file.
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    let (code, detail) = if gif {
+    let (code, detail, interrupted, normal_exit) = if gif {
         // The scratch MP4 is a private file (mode 0600, O_EXCL, unpredictable
         // name) owned by this process and unlinked on every exit below.
         let tf = try { std.fs_ops.TempFile.create("screengrab-rec-")? } catch {
@@ -175,19 +227,25 @@ priv fn record_region(
         }
         defer std.fs_ops.TempFile.remove(move tf)
         let scratch = std.fs_ops.TempFile.path(tf)
-        let (capture_code, capture_detail) = record_mp4(scratch, rw, rh, fps, duration, input)
-        if capture_code != 0u8 {
-            (capture_code, capture_detail)
+        let (capture_code, capture_detail, capture_interrupted, capture_normal) = record_mp4(scratch, rw, rh, fps, duration, input, watcher)
+        if capture_code != 0u8 || capture_interrupted {
+            let capped = if capture_code != 0u8 { capture_code } else { 1u8 }
+            let was_interrupted = capture_interrupted || capture_code != 0u8
+            (capped, capture_detail, was_interrupted, capture_normal)
         } else {
-            convert_gif(scratch, final_path, fps)
+            convert_gif(scratch, final_path, fps, watcher)
         }
     } else {
-        record_mp4(final_path, rw, rh, fps, duration, input)
+        record_mp4(final_path, rw, rh, fps, duration, input, watcher)
     }
-    let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(watcher) ?? .None
     let _ = std.sys.Signals.close(move watcher)?
-    let interrupted = sig is .Some(_)
-    let saved_on_interrupt = interrupted && !gif && (std.sys.Fs.exists(final_path) ?? false)
+    let nonempty = try {
+        let st = std.sys.Fs.stat(final_path)?
+        st.kind is std.sys.FileKind.File && st.len > 0u64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let saved_on_interrupt = interrupted && normal_exit && !gif && nonempty
     if code != 0u8 && !saved_on_interrupt {
         if detail.len() > 0 {
             std.sys.Stdio.eprintln(detail.trim())

@@ -216,7 +216,7 @@ test "toolbar scales down to stay inside narrow monitors" {
         .Some(b) => assert b.same(.Copy),
         .None => assert false,
     }
-    // Wide monitors keep the original 732x88 toolbar.
+    // Wide monitors keep the full 766x88 toolbar.
     let wide = build_toolbar(Rect.new(100, 100, 500, 300), Rect.new(0, 0, 1920, 1080))
     assert wide.w == TOOLBAR_W && wide.h == TOOLBAR_H
 }

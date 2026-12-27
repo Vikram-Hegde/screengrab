@@ -45,7 +45,7 @@ pub fn EditorButton.same(a: EditorButton, b: EditorButton) -> bool {
     }
 }
 
-pub const TOOLBAR_W: f64 = 732.0;
+pub const TOOLBAR_W: f64 = 766.0;
 pub const TOOLBAR_H: f64 = 88.0;
 
 // Local toolbar geometry (design units, scaled to fit narrow monitors). Both
@@ -61,11 +61,11 @@ const NAV_BTN_W: f64 = 36.0;
 const UNDO_X: f64 = 423.0;
 const REDO_X: f64 = 463.0;
 const COPY_X: f64 = 519.0;
-const COPY_W: f64 = 70.0;
-const SAVE_X: f64 = 595.0;
-const SAVE_W: f64 = 64.0;
-const PIN_X: f64 = 665.0;
-const PIN_W: f64 = 56.0;
+const COPY_W: f64 = 78.0;
+const SAVE_X: f64 = 603.0;
+const SAVE_W: f64 = 78.0;
+const PIN_X: f64 = 687.0;
+const PIN_W: f64 = 68.0;
 const ACTION_H: f64 = 36.0;
 const ROW2_Y: f64 = 53.0;
 const SWATCH_X0: f64 = 14.0;
@@ -86,11 +86,6 @@ const SEP1_X: f64 = 416.5;
 const SEP2_X: f64 = 511.5;
 const SEP_TOP: f64 = 19.0;
 const SEP_BOTTOM: f64 = 43.0;
-const HINT_CLIP_X: f64 = 380.0;
-const HINT_X: f64 = 388.0;
-const HINT_CLIP_Y: f64 = 52.0;
-const HINT_CLIP_H: f64 = 28.0;
-const HINT_CY: f64 = 67.0;
 /// Hit slop for capture-area handles: the drawn handle square is 8x8.
 const AREA_HANDLE_SLOP: i64 = 4;
 
@@ -323,6 +318,34 @@ fn tool_tip(t: Tool) -> str {
         .Text => "Click, type, Enter commits"
         .Number => "Click to place next number"
         .Censor => "Drag to pixelate private info"
+    }
+}
+
+/// Tool whose name, shortcut and description the toolbar hint shows: the
+/// hovered tool while the pointer is on one, otherwise the active tool.
+fn tip_tool(e: Editor) -> Tool {
+    match e.hover {
+        .Some(h) => match h {
+            .Tool(t) => t,
+            _ => e.tool,
+        },
+        .None => e.tool,
+    }
+}
+
+/// Toolbar item under the pointer when it is one of the tool buttons.
+fn hovered_tool_item(e: Editor) -> Option<ToolbarItem> {
+    match e.hover {
+        .Some(h) => match h {
+            .Tool(_) => {
+                for it in e.toolbar.items {
+                    if it.id.same(h) { return .Some(it) }
+                }
+                .None
+            },
+            _ => .None,
+        },
+        .None => .None,
     }
 }
 
@@ -950,6 +973,40 @@ priv fn draw_action(mut c: Canvas, it: ToolbarItem, label: str, icon: Icon, prim
     c.text_mid(sx + iw + gap, cy, 13.0, label, color_white(), alpha_text, true)
 }
 
+/// Floating tooltip for the hovered tool button: name, shortcut keycap and
+/// description in a small card above the toolbar (or below it if the toolbar
+/// is near the top edge of the screen). Coordinates are toolbar-local.
+fn draw_tool_tooltip(mut c: Canvas, e: Editor, t: Tool, item: ToolbarItem, s: f64) needs { Cr } {
+    let name = t.name()
+    let desc = tool_tip(t)
+    let name_w = c.text_width(12.5, name, true)
+    let desc_w = c.text_width(12.0, desc, false)
+    let key_w = 20.0
+    let pad = 12.0
+    let gap1 = 7.0
+    let gap2 = 10.0
+    let w = pad * 2.0 + name_w + gap1 + key_w + gap2 + desc_w
+    let h = 30.0
+    let local_x = (item.x - e.toolbar.x) / s
+    let local_w = item.w / s
+    let min_x = 6.0
+    let max_x = f64_max(TOOLBAR_W - w - 6.0, min_x)
+    let x = clampf(local_x + local_w / 2.0 - w / 2.0, min_x, max_x)
+    let above = e.toolbar.y >= (h + 8.0) * s + 8.0
+    let y = if above { -(h + 8.0) } else { TOOLBAR_H + 8.0 }
+    c.fill_round_rect(x, y + 3.0, w, h, 8.0, color_black(), 0.38)
+    c.fill_round_rect(x, y, w, h, 8.0, color_ink(), 0.98)
+    c.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 7.5, 1.0, color_white(), 0.18)
+    let cy = y + h / 2.0
+    let tx = x + pad
+    c.text_mid(tx, cy, 12.5, name, color_white(), 0.96, true)
+    let kx = tx + name_w + gap1
+    c.fill_round_rect(kx, cy - 9.0, key_w, 18.0, 5.0, color_white(), 0.075)
+    c.stroke_round_rect(kx + 0.5, cy - 8.5, key_w - 1.0, 17.0, 5.0, 1.0, color_white(), 0.16)
+    c.text_mid_centered(kx + key_w / 2.0, cy, 10.5, t.shortcut(), color_white(), 0.78, true)
+    c.text_mid(kx + key_w + gap2, cy, 12.0, desc, color_white(), 0.68, false)
+}
+
 fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     let tx = e.toolbar.x
     let ty = e.toolbar.y
@@ -1046,9 +1103,13 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
                 } else if hovered {
                     c.ring(cx, cy, 11.2, 1.5, color_white(), 0.38)
                 }
+                let col = palette_color(i)
+                let lum = (col.r.to_u64() * 299u64 + col.g.to_u64() * 587u64 + col.b.to_u64() * 114u64) / 1000u64
+                let edge_col = if lum < 90u64 { color_white() } else { color_black() }
+                let edge_a = if lum < 90u64 { if hovered { 0.62 } else { 0.42 } } else { if hovered { 0.38 } else { 0.28 } }
                 c.circle(cx + 0.3, cy + 0.8, 8.5, color_black(), 0.32)
-                c.circle(cx, cy, 8.2, palette_color(i), 1.0)
-                c.ring(cx, cy, 8.6, 1.0, color_black(), 0.28)
+                c.circle(cx, cy, 8.2, col, 1.0)
+                c.ring(cx, cy, 8.6, 1.0, edge_col, edge_a)
             },
             .Size(i) => {
                 let cx = li.x + li.w / 2.0
@@ -1069,22 +1130,11 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
         }
     }
 
-    // Contextual tip: tool name, keycap, description.
-    let tip_x = HINT_X
-    c.save()
-    c.clip_rect(HINT_CLIP_X, HINT_CLIP_Y, TOOLBAR_W - HINT_CLIP_X - 10.0, HINT_CLIP_H)
-    let cy = HINT_CY
-    let name_s = e.tool.name()
-    let name_w = c.text_width(12.0, name_s, true)
-    c.text_mid(tip_x, cy, 12.0, name_s, color_white(), 0.94, true)
-    let kx = tip_x + name_w + 7.0
-    let kw = 18.0
-    c.fill_round_rect(kx, cy - 9.0, kw, 18.0, 5.0, color_white(), 0.075)
-    c.stroke_round_rect(kx + 0.5, cy - 8.5, kw - 1.0, 17.0, 5.0, 1.0, color_white(), 0.14)
-    c.text_mid_centered(kx + kw / 2.0, cy, 10.5, e.tool.shortcut(), color_white(), 0.74, true)
-    let desc = tool_tip(e.tool)
-    c.text_mid(kx + kw + 8.0, cy, 12.0, desc, color_white(), 0.62, false)
-    c.restore()
+    // Hovering a tool shows a floating tooltip anchored to that button.
+    match hovered_tool_item(e) {
+        .Some(item) => draw_tool_tooltip(mut c, e, tip_tool(e), item, s),
+        .None => {},
+    }
     c.restore()
 }
 
@@ -1207,12 +1257,25 @@ priv fn draw_shape_selection(mut c: Canvas, a: Annotation, ox: f64, oy: f64, hov
         }
     }
     if label.len() > 0 {
-        let bb = annotation_box(a)
-        let top = bb.y + oy
         let tw = c.text_width(11.0, label, true)
         let pw = tw + 16.0
-        let lx = f64_max(8.0, bb.x + ox)
-        let ly = if top - 26.0 >= 8.0 { top - 26.0 } else { top + 8.0 }
+        let lx: f64 = 0.0
+        let ly: f64 = 0.0
+        if a.tool is .Line || a.tool is .Arrow {
+            // Straight shapes have no meaningful bounding-box corner: anchor
+            // the label above the line's own midpoint so diagonal arrows keep
+            // it on the shape instead of off at a box corner.
+            let mid_x = (a.x1 + a.x2) / 2.0 + ox
+            let mid_y = (a.y1 + a.y2) / 2.0 + oy
+            let wf = c.w.to_f64()
+            lx = clampf(mid_x - pw / 2.0, 8.0, f64_max(wf - pw - 8.0, 8.0))
+            ly = if mid_y - 36.0 >= 8.0 { mid_y - 36.0 } else { mid_y + 14.0 }
+        } else {
+            let bb = annotation_box(a)
+            let top = bb.y + oy
+            lx = f64_max(8.0, bb.x + ox)
+            ly = if top - 26.0 >= 8.0 { top - 26.0 } else { top + 8.0 }
+        }
         c.fill_round_rect(lx, ly, pw, 22.0, 7.0, color_ink(), 0.94)
         c.stroke_round_rect(lx + 0.5, ly + 0.5, pw - 1.0, 21.0, 7.0, 1.0, color_white(), 0.12)
         c.text_mid_centered(lx + pw / 2.0, ly + 11.0, 11.0, label, color_white(), 0.9, true)
