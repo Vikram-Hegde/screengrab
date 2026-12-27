@@ -133,11 +133,11 @@ fn arrow_head_hit(a: Annotation, x: f64, y: f64, slop: f64) -> bool {
     if len < 0.5 {
         return (x - a.x1).hypot(y - a.y1) <= a.width + slop
     }
-    let head0 = f64_max(a.width * 4.2, 15.0)
-    let head = if head0 > len * 0.85 { len * 0.85 } else { head0 }
+    let head0 = f64_max(a.width * ARROW_HEAD_SCALE, ARROW_HEAD_MIN)
+    let head = if head0 > len * ARROW_HEAD_MAX_FRAC { len * ARROW_HEAD_MAX_FRAC } else { head0 }
     let ux = dx / len
     let uy = dy / len
-    let hw = head * 0.52
+    let hw = head * ARROW_HEAD_WIDTH_FRAC
     let bx = a.x2 - ux * head
     let by = a.y2 - uy * head
     let w1x = bx - uy * hw
@@ -330,11 +330,16 @@ pub fn moved_endpoint(a: Annotation, which: Handle, x: f64, y: f64, bounds: FBox
     b
 }
 
-/// Resizes a Number marker's circle radius from the distance to its centre.
+/// Resizes a Number marker's circle radius from the distance to its centre,
+/// clamping the radius to the room between the centre and the region bounds.
 pub fn resized_number(a: Annotation, x: f64, y: f64, bounds: FBox) -> Annotation {
-    let _ = bounds
     let b = a.duplicate()
-    b.width = clampf64((x - a.x1).hypot(y - a.y1), 5.0, 140.0)
+    let room_x = f64_min(a.x1 - bounds.x, bounds.x + bounds.w - a.x1)
+    let room_y = f64_min(a.y1 - bounds.y, bounds.y + bounds.h - a.y1)
+    let room = f64_min(room_x, room_y)
+    let max_r = f64_min(140.0, f64_max(room, 0.0))
+    let min_r = f64_min(5.0, max_r)
+    b.width = clampf64((x - a.x1).hypot(y - a.y1), min_r, max_r)
     b
 }
 
@@ -353,6 +358,52 @@ pub fn handle_point_f(b: FBox, h: Handle) -> (f64, f64) {
         .L => (b.x, my),
         .P1 | .P2 | .None => (mx, my),
     }
+}
+
+/// Position of handle `h` on the annotation's raw shape. Ellipse handles sit
+/// on the curve (matching [[annotation_handles]]); other kinds use their
+/// padded selection box.
+pub fn shape_handle_point(a: Annotation, h: Handle) -> (f64, f64) {
+    if a.tool is .Ellipse {
+        for sh in annotation_handles(a) {
+            if sh.kind == h {
+                return (sh.x, sh.y)
+            }
+        }
+        return ((a.x1 + a.x2) / 2.0, (a.y1 + a.y2) / 2.0)
+    }
+    handle_point_f(annotation_box(a), h)
+}
+
+/// Converts a desired raw shape-handle position into the padded-box handle
+/// position that [[resize_box_f]] and [[resized_annotation]] expect. Ellipse
+/// diagonal handles lie on the curve at k = (1 + sqrt(2)/2) / 2 of the raw
+/// box, so invert that mapping; edge handles map directly to raw edges.
+pub fn shape_resize_target(a: Annotation, h: Handle, sx: f64, sy: f64) -> (f64, f64) {
+    if !(a.tool is .Ellipse) { return (sx, sy) }
+    let pad = a.width * 0.5 + 1.0
+    let x1 = f64_min(a.x1, a.x2)
+    let x2 = f64_max(a.x1, a.x2)
+    let y1 = f64_min(a.y1, a.y2)
+    let y2 = f64_max(a.y1, a.y2)
+    let d = 0.7071067811865476
+    let k = (1.0 + d) / 2.0
+    let other = 1.0 - k
+    let tx = match h {
+        .L => sx - pad,
+        .R => sx + pad,
+        .TL | .BL => ((sx - x2 * other) / k) - pad,
+        .TR | .BR => ((sx - x1 * other) / k) + pad,
+        _ => sx,
+    }
+    let ty = match h {
+        .T => sy - pad,
+        .B => sy + pad,
+        .TL | .TR => ((sy - y2 * other) / k) - pad,
+        .BL | .BR => ((sy - y1 * other) / k) + pad,
+        _ => sy,
+    }
+    (tx, ty)
 }
 
 

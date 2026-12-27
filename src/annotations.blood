@@ -112,6 +112,14 @@ pub fn number_radius(idx: u64) -> f64 {
 /// Pixel block size used by the Censor tool.
 pub const CENSOR_BLOCK: u64 = 14
 
+/// Arrow-head proportions shared by hit testing (`edit.blood`) and rendering
+/// (`gfx.blood`'s `Canvas.arrow`).
+pub const ARROW_HEAD_SCALE: f64 = 4.2
+pub const ARROW_HEAD_MIN: f64 = 15.0
+pub const ARROW_HEAD_MAX_FRAC: f64 = 0.85
+pub const ARROW_HEAD_WIDTH_FRAC: f64 = 0.52
+pub const ARROW_SHAFT_HEAD_FRAC: f64 = 0.8
+
 @derive(Copy, Show)
 pub struct Point {
     pub x: f64 = 0.0
@@ -177,16 +185,23 @@ pub fn max_number(xs: Vec<Annotation>) -> u32 {
 }
 
 /// Applies the Shift constraint to a draft being dragged: squares for
-/// Rect/Ellipse/Censor and 45-degree increments for Line/Arrow.
-pub fn constrain_draft(mut a: Annotation, shift: bool) {
+/// Rect/Ellipse/Censor and 45-degree increments for Line/Arrow. Shapes are
+/// clamped so a constrained draft never extends past `bounds` (the region).
+pub fn constrain_draft(mut a: Annotation, shift: bool, bounds: FBox) {
     if !shift { return }
     match a.tool {
         .Rect | .Ellipse | .Censor => {
             let dx = a.x2 - a.x1
             let dy = a.y2 - a.y1
-            let side = f64_max(dx.abs(), dy.abs())
-            a.x2 = if dx < 0.0 { a.x1 - side } else { a.x1 + side }
-            a.y2 = if dy < 0.0 { a.y1 - side } else { a.y1 + side }
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+            let max_x = if sx < 0.0 { a.x1 - bounds.x } else { bounds.x + bounds.w - a.x1 }
+            let max_y = if sy < 0.0 { a.y1 - bounds.y } else { bounds.y + bounds.h - a.y1 }
+            let limit = f64_min(f64_max(max_x, 0.0), f64_max(max_y, 0.0))
+            let side0 = f64_max(dx.abs(), dy.abs())
+            let side = if side0 > limit { limit } else { side0 }
+            a.x2 = a.x1 + sx * side
+            a.y2 = a.y1 + sy * side
         },
         .Line | .Arrow => {
             let dx = a.x2 - a.x1
@@ -204,6 +219,8 @@ pub fn constrain_draft(mut a: Annotation, shift: bool) {
                 a.x2 = a.x1 + sx * d
                 a.y2 = a.y1 + sy * d
             }
+            a.x2 = clampf64(a.x2, bounds.x, bounds.x + bounds.w)
+            a.y2 = clampf64(a.y2, bounds.y, bounds.y + bounds.h)
         },
         _ => {}
     }
@@ -269,17 +286,55 @@ pub fn draw_annotation(mut c: Canvas, a: Annotation, base: Bitmap) needs { Cr } 
             c.text_mid_centered(a.x1, a.y1, a.width * 1.05, label, label_col, 1.0, true)
         },
         .Censor => {
-            let rx = f64_min(a.x1, a.x2)
-            let ry = f64_min(a.y1, a.y2)
             let rw = (a.x2 - a.x1).abs()
             let rh = (a.y2 - a.y1).abs()
             if rw < 1.0 || rh < 1.0 { return }
-            let rect = Rect.new(rx.round().to_i64(), ry.round().to_i64(), rw.round().to_i64(), rh.round().to_i64())
+            let rect = censor_rect(a)
             let patch = base.pixelated_patch(rect, CENSOR_BLOCK)
             if patch.w == 0 || patch.h == 0 { return }
             c.draw_bitmap(patch, rect.x.to_f64(), rect.y.to_f64(), 1.0)
         },
     }
+}
+
+/// Integer region-local rectangle a Censor annotation pixelates.
+fn censor_rect(a: Annotation) -> Rect {
+    let rx = f64_min(a.x1, a.x2)
+    let ry = f64_min(a.y1, a.y2)
+    let rw = (a.x2 - a.x1).abs()
+    let rh = (a.y2 - a.y1).abs()
+    Rect.new(rx.round().to_i64(), ry.round().to_i64(), rw.round().to_i64(), rh.round().to_i64())
+}
+
+/// Cached pixelated patch for one Censor annotation, keyed by its rectangle.
+/// The editor clears its cache whenever `base` is re-cropped, so equal keys
+/// always mean the same pixels of the same base image.
+pub struct CensorPatch {
+    pub rect: Rect
+    pub patch: Bitmap
+}
+
+/// Draws an annotation like [[draw_annotation]], but Censor blocks reuse the
+/// cached pixelated patch in `cache[slot]` when their rectangle is unchanged.
+pub fn draw_annotation_cached(mut c: Canvas, a: Annotation, base: Bitmap, mut cache: Vec<CensorPatch>, slot: u64) needs { Cr } {
+    if !(a.tool is .Censor) {
+        draw_annotation(mut c, a, base)
+        return
+    }
+    let rw = (a.x2 - a.x1).abs()
+    let rh = (a.y2 - a.y1).abs()
+    if rw < 1.0 || rh < 1.0 { return }
+    let rect = censor_rect(a)
+    while cache.len() <= slot {
+        cache.push(CensorPatch { rect: Rect.new(0, 0, 0, 0), patch: Bitmap.new(0, 0) })
+    }
+    if cache[slot].rect != rect {
+        cache[slot].rect = rect
+        cache[slot].patch = base.pixelated_patch(rect, CENSOR_BLOCK)
+    }
+    let patch = cache[slot].patch
+    if patch.w == 0 || patch.h == 0 { return }
+    c.draw_bitmap(patch, rect.x.to_f64(), rect.y.to_f64(), 1.0)
 }
 
 /// Flattens the base image and all annotations into a new bitmap (used for

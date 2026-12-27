@@ -48,65 +48,110 @@ pub fn EditorButton.same(a: EditorButton, b: EditorButton) -> bool {
 pub const TOOLBAR_W: f64 = 732.0;
 pub const TOOLBAR_H: f64 = 88.0;
 
-
-/// Bounds the toolbar should stay inside: the monitor that fully contains the
-/// selection, or the whole screen when the selection spans monitors.
-pub fn toolbar_bounds(monitors: Vec<Rect>, area: Rect, screen_w: u64, screen_h: u64) -> Rect {
-    monitor_for_area(monitors, area, screen_w.to_i64(), screen_h.to_i64())
-}
+// Local toolbar geometry (design units, scaled to fit narrow monitors). Both
+// build_toolbar (hit rectangles) and draw_toolbar (painting) read these.
+const TOOLBAR_MARGIN: f64 = 8.0;
+const TOOLBAR_GAP: f64 = 12.0;
+const TOOL_X0: f64 = 10.0;
+const TOOL_ROW_Y: f64 = 10.0;
+const TOOL_STEP: f64 = 40.0;
+const TOOL_BTN_W: f64 = 36.0;
+const TOOL_BTN_H: f64 = 36.0;
+const NAV_BTN_W: f64 = 36.0;
+const UNDO_X: f64 = 423.0;
+const REDO_X: f64 = 463.0;
+const COPY_X: f64 = 519.0;
+const COPY_W: f64 = 70.0;
+const SAVE_X: f64 = 595.0;
+const SAVE_W: f64 = 64.0;
+const PIN_X: f64 = 665.0;
+const PIN_W: f64 = 56.0;
+const ACTION_H: f64 = 36.0;
+const ROW2_Y: f64 = 53.0;
+const SWATCH_X0: f64 = 14.0;
+const SWATCH_STEP: f64 = 28.0;
+const SWATCH_W: f64 = 24.0;
+const SWATCH_H: f64 = 28.0;
+const SWATCH_WELL_X: f64 = 9.0;
+const SWATCH_WELL_Y: f64 = 51.5;
+const SWATCH_WELL_W: f64 = 232.0;
+const WELL_H: f64 = 31.0;
+const SIZE_X0: f64 = 256.0;
+const SIZE_STEP: f64 = 36.0;
+const SIZE_W: f64 = 32.0;
+const SIZE_H: f64 = 28.0;
+const SIZE_WELL_X: f64 = 250.0;
+const SIZE_WELL_W: f64 = 116.0;
+const SEP1_X: f64 = 416.5;
+const SEP2_X: f64 = 511.5;
+const SEP_TOP: f64 = 19.0;
+const SEP_BOTTOM: f64 = 43.0;
+const HINT_CLIP_X: f64 = 380.0;
+const HINT_X: f64 = 388.0;
+const HINT_CLIP_Y: f64 = 52.0;
+const HINT_CLIP_H: f64 = 28.0;
+const HINT_CY: f64 = 67.0;
+/// Hit slop for capture-area handles: the drawn handle square is 8x8.
+const AREA_HANDLE_SLOP: i64 = 4;
 
 /// Computes where the toolbar floats (below the selection, above it, or inside
 /// its bottom edge when there is no room) within `bounds` and the hit rectangle
 /// of every item. Keeping `bounds` to the selection's monitor stops the toolbar
-/// from spilling onto a neighbouring monitor (and over its top bar).
+/// from spilling onto a neighbouring monitor (and over its top bar). On narrow
+/// monitors the whole toolbar scales down uniformly so every button stays on
+/// screen and clickable.
 pub fn build_toolbar(area: Rect, bounds: Rect) -> ToolbarLayout {
     let bx = bounds.x.to_f64()
     let by = bounds.y.to_f64()
     let bw = bounds.w.to_f64()
     let bh = bounds.h.to_f64()
-    let min_x = bx + 8.0
-    let max_x = f64_max(bx + bw - TOOLBAR_W - 8.0, min_x)
-    let min_y = by + 8.0
-    let max_y = f64_max(by + bh - TOOLBAR_H - 8.0, min_y)
+    let avail_w = f64_max(bw - TOOLBAR_MARGIN * 2.0, 1.0)
+    let scale = if avail_w < TOOLBAR_W { avail_w / TOOLBAR_W } else { 1.0 }
+    let tw = TOOLBAR_W * scale
+    let th = TOOLBAR_H * scale
+    let min_x = bx + TOOLBAR_MARGIN
+    let max_x = f64_max(bx + bw - tw - TOOLBAR_MARGIN, min_x)
+    let min_y = by + TOOLBAR_MARGIN
+    let max_y = f64_max(by + bh - th - TOOLBAR_MARGIN, min_y)
 
-    let x = clampf(area.x.to_f64() + area.w.to_f64() / 2.0 - TOOLBAR_W / 2.0, min_x, max_x)
-    let y_below = area.bottom().to_f64() + 12.0
-    let y_above = area.y.to_f64() - TOOLBAR_H - 12.0
+    let x = clampf(area.x.to_f64() + area.w.to_f64() / 2.0 - tw / 2.0, min_x, max_x)
+    let y_below = area.bottom().to_f64() + TOOLBAR_GAP
+    let y_above = area.y.to_f64() - th - TOOLBAR_GAP
     let y = y_below
-    if y_below + TOOLBAR_H > by + bh - 8.0 {
-        if y_above >= by + 8.0 {
+    if y_below + th > by + bh - TOOLBAR_MARGIN {
+        if y_above >= by + TOOLBAR_MARGIN {
             y = y_above
         } else {
-            y = area.bottom().to_f64() - TOOLBAR_H - 14.0
+            y = area.bottom().to_f64() - th - 14.0 * scale
         }
     }
     let y = clampf(y, min_y, max_y)
 
     let items: Vec<ToolbarItem> = Vec.with_capacity(28)
-    let y1 = y + 10.0
+    let y1 = y + TOOL_ROW_Y * scale
+    let y2 = y + ROW2_Y * scale
     let tools = all_tools()
     for i in 0..tools.len() {
         items.push(ToolbarItem {
             id: EditorButton.Tool(tools[i]),
-            x: x + 10.0 + i.to_f64() * 40.0,
+            x: x + (TOOL_X0 + i.to_f64() * TOOL_STEP) * scale,
             y: y1,
-            w: 36.0,
-            h: 36.0,
+            w: TOOL_BTN_W * scale,
+            h: TOOL_BTN_H * scale,
         })
     }
-    items.push(ToolbarItem { id: .Undo, x: x + 423.0, y: y1, w: 36.0, h: 36.0 })
-    items.push(ToolbarItem { id: .Redo, x: x + 463.0, y: y1, w: 36.0, h: 36.0 })
-    items.push(ToolbarItem { id: .Copy, x: x + 519.0, y: y1, w: 70.0, h: 36.0 })
-    items.push(ToolbarItem { id: .Save, x: x + 595.0, y: y1, w: 64.0, h: 36.0 })
-    items.push(ToolbarItem { id: .Pin, x: x + 665.0, y: y1, w: 56.0, h: 36.0 })
-    let y2 = y + 53.0
+    items.push(ToolbarItem { id: .Undo, x: x + UNDO_X * scale, y: y1, w: NAV_BTN_W * scale, h: ACTION_H * scale })
+    items.push(ToolbarItem { id: .Redo, x: x + REDO_X * scale, y: y1, w: NAV_BTN_W * scale, h: ACTION_H * scale })
+    items.push(ToolbarItem { id: .Copy, x: x + COPY_X * scale, y: y1, w: COPY_W * scale, h: ACTION_H * scale })
+    items.push(ToolbarItem { id: .Save, x: x + SAVE_X * scale, y: y1, w: SAVE_W * scale, h: ACTION_H * scale })
+    items.push(ToolbarItem { id: .Pin, x: x + PIN_X * scale, y: y1, w: PIN_W * scale, h: ACTION_H * scale })
     for i in 0..8u64 {
-        items.push(ToolbarItem { id: EditorButton.Color(i), x: x + 14.0 + i.to_f64() * 28.0, y: y2, w: 24.0, h: 28.0 })
+        items.push(ToolbarItem { id: EditorButton.Color(i), x: x + (SWATCH_X0 + i.to_f64() * SWATCH_STEP) * scale, y: y2, w: SWATCH_W * scale, h: SWATCH_H * scale })
     }
     for i in 0..3u64 {
-        items.push(ToolbarItem { id: EditorButton.Size(i), x: x + 256.0 + i.to_f64() * 36.0, y: y2, w: 32.0, h: 28.0 })
+        items.push(ToolbarItem { id: EditorButton.Size(i), x: x + (SIZE_X0 + i.to_f64() * SIZE_STEP) * scale, y: y2, w: SIZE_W * scale, h: SIZE_H * scale })
     }
-    ToolbarLayout { x, y, w: TOOLBAR_W, h: TOOLBAR_H, items }
+    ToolbarLayout { x, y, w: tw, h: th, items }
 }
 
 @derive(Copy, Eq)
@@ -170,6 +215,8 @@ pub struct Editor {
     area_origin: Rect
     hover_area_handle: Handle
     hover_area_inside: bool
+    nudge_active: bool
+    censor_cache: Vec<CensorPatch>
     config: OutputConfig
 }
 
@@ -191,6 +238,7 @@ fn take_snapshot(e: Editor) -> Snapshot {
 fn push_undo(mut e: Editor) {
     e.undo.push(take_snapshot(e))
     e.redo.clear()
+    e.nudge_active = false
 }
 
 fn clear_edit_selection(mut e: Editor) {
@@ -202,13 +250,15 @@ fn clear_edit_selection(mut e: Editor) {
     e.hover_edit_inside = false
     e.hover_area_handle = Handle.None
     e.hover_area_inside = false
+    e.nudge_active = false
 }
 
 fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
     e.area = snap.area
     e.base = e.shot.crop(snap.area)
+    e.censor_cache.clear()
     e.annotations = snap.annotations
-    let tb = toolbar_bounds(e.monitors, snap.area, e.screen_w, e.screen_h)
+    let tb = monitor_for_area(e.monitors, snap.area, e.screen_w.to_i64(), e.screen_h.to_i64())
     e.toolbar = build_toolbar(snap.area, tb)
     e.has_draft = false
     e.text_active = false
@@ -217,7 +267,9 @@ fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
 }
 
 fn undo(mut e: Editor) {
-    if e.undo.is_empty() { return }
+    // Never undo underneath an in-progress text draft: apply_snapshot clears
+    // it and the typed text would vanish silently.
+    if e.text_active || e.undo.is_empty() { return }
     let prev = try { e.undo.pop()? } catch { std.NotFound { .. } => return }
     let cur = take_snapshot(e)
     e.redo.push(cur)
@@ -225,7 +277,7 @@ fn undo(mut e: Editor) {
 }
 
 fn redo(mut e: Editor) {
-    if e.redo.is_empty() { return }
+    if e.text_active || e.redo.is_empty() { return }
     let next = try { e.redo.pop()? } catch { std.NotFound { .. } => return }
     let cur = take_snapshot(e)
     e.undo.push(cur)
@@ -244,12 +296,13 @@ fn apply_area(mut e: Editor, new_area: Rect) {
     let dy = (e.area.y - new_area.y).to_f64()
     e.area = new_area
     e.base = e.shot.crop(new_area)
+    e.censor_cache.clear()
     if dx != 0.0 || dy != 0.0 {
         e.annotations = shifted_annotations(e.annotations, dx, dy)
         e.text_x += dx
         e.text_y += dy
     }
-    let tb = toolbar_bounds(e.monitors, new_area, e.screen_w, e.screen_h)
+    let tb = monitor_for_area(e.monitors, new_area, e.screen_w.to_i64(), e.screen_h.to_i64())
     e.toolbar = build_toolbar(new_area, tb)
 }
 
@@ -388,9 +441,7 @@ fn press_canvas(mut e: Editor, x: i64, y: i64) {
         return
     }
     if e.text_active {
-        let was_typing = e.text_buf.len() > 0
         commit_text(mut e)
-        let _ = was_typing
     }
     if !in_region(e, x, y) { return }
     let fx = (x - e.area.x).to_f64()
@@ -428,9 +479,15 @@ fn local_coords(e: Editor, x: i64, y: i64) -> (f64, f64) {
     ((x - e.area.x).to_f64(), (y - e.area.y).to_f64())
 }
 
+/// Capture-area handle under a pointer, using only the drawn 8x8 handle
+/// square so annotations near the region border remain easy to select.
+fn capture_handle_at(area: Rect, x: i64, y: i64) -> Handle {
+    hit_handle(area, x, y, AREA_HANDLE_SLOP)
+}
+
 fn update_select_hover(mut e: Editor, x: i64, y: i64) {
     let (lx, ly) = local_coords(e, x, y)
-    e.hover_area_handle = hit_handle(e.area, x, y, 10)
+    e.hover_area_handle = capture_handle_at(e.area, x, y)
     e.hover_area_inside = e.area.contains(x, y)
     match e.sel_idx {
         .Some(i) if i < e.annotations.len() => {
@@ -474,7 +531,7 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
                     .Line | .Arrow => e.edit_drag = EditDrag.Endpoint,
                     _ => {
                         e.edit_drag = EditDrag.Resize
-                        let (nx, ny) = handle_point_f(e.edit_box, h)
+                        let (nx, ny) = shape_handle_point(a, h)
                         e.edit_off_x = lx - nx
                         e.edit_off_y = ly - ny
                     },
@@ -486,8 +543,9 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
         },
         _ => {}
     }
-    // 2. Capture-area handles on the region border (root coordinates).
-    let rh = hit_handle(e.area, x, y, 10)
+    // 2. Capture-area handles on the region border (root coordinates), only
+    //    within the drawn 8px handle squares so annotations near corners win.
+    let rh = capture_handle_at(e.area, x, y)
     if rh != .None {
         clear_edit_selection(mut e)
         e.area_origin = e.area
@@ -534,7 +592,9 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
     }
 }
 
-fn motion_select(mut e: Editor, x: i64, y: i64) {
+/// Applies an active Select-tool drag. Returns true only when the area or an
+/// annotation actually changed, so callers can skip a redraw otherwise.
+fn motion_select(mut e: Editor, x: i64, y: i64) -> bool {
     let full = full_screen_box(e)
     if e.edit_drag is .MoveArea {
         let dx = x - e.edit_press_x.to_i64()
@@ -546,8 +606,9 @@ fn motion_select(mut e: Editor, x: i64, y: i64) {
                 e.edit_changed = true
             }
             apply_area(mut e, na)
+            return true
         }
-        return
+        return false
     }
     if e.edit_drag is .ResizeArea {
         let na = resize_selection(e.area_origin, e.edit_handle, x, y, full)
@@ -557,31 +618,51 @@ fn motion_select(mut e: Editor, x: i64, y: i64) {
                 e.edit_changed = true
             }
             apply_area(mut e, na)
+            return true
         }
-        return
+        return false
     }
     let idx = match e.sel_idx {
         .Some(i) if i < e.annotations.len() => i,
-        _ => return,
+        _ => return false,
     }
     let (lx, ly) = local_coords(e, x, y)
     let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
     if e.edit_drag is .Move {
         let (dx, dy) = clamp_move(e.edit_box, lx - e.edit_press_x, ly - e.edit_press_y, bounds)
-        if (dx != 0.0 || dy != 0.0) && !e.edit_changed {
-            push_undo(mut e)
-            e.edit_changed = true
+        let na = moved_annotation(e.edit_origin, dx, dy)
+        let cur = e.annotations[idx]
+        let changed = (na.x1 - cur.x1).abs() > 0.001 || (na.y1 - cur.y1).abs() > 0.001
+            || (na.x2 - cur.x2).abs() > 0.001 || (na.y2 - cur.y2).abs() > 0.001
+        if changed {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            e.annotations[idx] = na
+            return true
         }
-        e.annotations[idx] = moved_annotation(e.edit_origin, dx, dy)
+        return false
     } else if e.edit_drag is .Resize {
-        let nb = resize_box_f(e.edit_box, e.edit_handle, lx - e.edit_off_x, ly - e.edit_off_y, bounds)
-        let changed = (nb.x - e.edit_box.x).abs() > 0.001 || (nb.y - e.edit_box.y).abs() > 0.001
-            || (nb.w - e.edit_box.w).abs() > 0.001 || (nb.h - e.edit_box.h).abs() > 0.001
-        if changed && !e.edit_changed {
-            push_undo(mut e)
-            e.edit_changed = true
+        let px = lx - e.edit_off_x
+        let py = ly - e.edit_off_y
+        let (tx, ty) = shape_resize_target(e.edit_origin, e.edit_handle, px, py)
+        let nb = resize_box_f(e.edit_box, e.edit_handle, tx, ty, bounds)
+        let na = resized_annotation(e.edit_origin, e.edit_box, nb, e.edit_handle)
+        let cur = e.annotations[idx]
+        let cur_box = annotation_box(cur)
+        let new_box = annotation_box(na)
+        let changed = (new_box.x - cur_box.x).abs() > 0.001 || (new_box.y - cur_box.y).abs() > 0.001
+            || (new_box.w - cur_box.w).abs() > 0.001 || (new_box.h - cur_box.h).abs() > 0.001
+        if changed {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            e.annotations[idx] = na
+            return true
         }
-        e.annotations[idx] = resized_annotation(e.edit_origin, e.edit_box, nb, e.edit_handle)
+        return false
     } else if e.edit_drag is .Endpoint {
         let na = moved_endpoint(e.edit_origin, e.edit_handle, lx, ly, bounds)
         let cur = e.annotations[idx]
@@ -594,22 +675,26 @@ fn motion_select(mut e: Editor, x: i64, y: i64) {
             }
             e.annotations[idx] = na
         }
+        return changed
     } else if e.edit_drag is .Radius {
         let na = resized_number(e.edit_origin, lx, ly, bounds)
         let cur = e.annotations[idx]
-        if (na.width - cur.width).abs() > 0.001 {
+        let changed = (na.width - cur.width).abs() > 0.001
+        if changed {
             if !e.edit_changed {
                 push_undo(mut e)
                 e.edit_changed = true
             }
             e.annotations[idx] = na
         }
+        return changed
     }
+    false
 }
 
 fn release_select(mut e: Editor, x: i64, y: i64) {
     if e.edit_drag != .None {
-        motion_select(mut e, x, y)
+        let _ = motion_select(mut e, x, y)
         e.edit_drag = EditDrag.None
         e.edit_changed = false
     }
@@ -628,6 +713,8 @@ fn delete_selected(mut e: Editor) {
     }
 }
 
+/// Nudges the selected annotation. Consecutive arrow-key presses coalesce into
+/// one undo entry (see `nudge_active`) so held-key moves undo in one step.
 fn nudge_selected(mut e: Editor, dx: f64, dy: f64) {
     let idx = match e.sel_idx {
         .Some(i) if i < e.annotations.len() => i,
@@ -637,33 +724,71 @@ fn nudge_selected(mut e: Editor, dx: f64, dy: f64) {
     let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
     let (cdx, cdy) = clamp_move(b, dx, dy, bounds)
     if cdx != 0.0 || cdy != 0.0 {
-        push_undo(mut e)
+        if !e.nudge_active {
+            push_undo(mut e)
+        }
+        e.nudge_active = true
         e.annotations[idx] = moved_annotation(e.annotations[idx], cdx, cdy)
     }
 }
 
+/// Restyles the selected annotation only when its colour actually changes, so
+/// re-picking the current colour does not push a no-op undo or wipe redo.
 fn restyle_selected_color(mut e: Editor, c: Rgba) {
     match e.sel_idx {
         .Some(i) if i < e.annotations.len() => {
-            push_undo(mut e)
-            e.annotations[i] = recolored_annotation(e.annotations[i], c)
+            if e.annotations[i].color != c {
+                push_undo(mut e)
+                e.annotations[i] = recolored_annotation(e.annotations[i], c)
+            }
         },
         _ => {}
     }
 }
 
+/// Restyles the selected annotation only when its stroke/text/marker size
+/// actually changes, so a no-op restyle leaves undo history alone.
 fn restyle_selected_size(mut e: Editor, idx: u64) {
     match e.sel_idx {
         .Some(i) if i < e.annotations.len() => {
-            push_undo(mut e)
-            e.annotations[i] = resized_annotation_preset(e.annotations[i], idx)
+            let next = resized_annotation_preset(e.annotations[i], idx)
+            if (next.width - e.annotations[i].width).abs() > 0.000001 {
+                push_undo(mut e)
+                e.annotations[i] = next
+            }
         },
         _ => {}
     }
 }
 
-fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
-    if !e.has_draft { return }
+fn apply_color(mut e: Editor, idx: u64) {
+    let i = if idx > 7u64 { 7u64 } else { idx }
+    e.color_idx = i
+    if e.has_draft {
+        e.draft.color = palette_color(i)
+    } else {
+        restyle_selected_color(mut e, palette_color(i))
+    }
+}
+
+fn apply_size(mut e: Editor, idx: u64) {
+    let i = if idx > 2u64 { 2u64 } else { idx }
+    e.size_idx = i
+    if e.has_draft {
+        match e.tool {
+            .Number => e.draft.width = number_radius(i),
+            .Text => e.draft.width = text_size(i),
+            _ => e.draft.width = stroke_size(i),
+        }
+    } else {
+        restyle_selected_size(mut e, i)
+    }
+}
+
+/// Updates the draft to the pointer. Returns true only when the draft's
+/// geometry changed, so duplicate motion events do not force a redraw.
+fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) -> bool {
+    if !e.has_draft { return false }
     let rw = e.area.w.to_f64()
     let rh = e.area.h.to_f64()
     let fx = clampf((x - e.area.x).to_f64(), 0.0, rw)
@@ -675,26 +800,33 @@ fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
                 let last = e.draft.points[n - 1u64]
                 if (fx - last.x).abs() + (fy - last.y).abs() >= 1.5 {
                     e.draft.points.push(Point { x: fx, y: fy })
+                    return true
                 }
-            } else {
-                e.draft.points.push(Point { x: fx, y: fy })
+                return false
             }
+            e.draft.points.push(Point { x: fx, y: fy })
+            true
         },
         _ => {
-            e.draft.x2 = fx
-            e.draft.y2 = fy
+            let next = e.draft.duplicate()
+            next.x2 = fx
+            next.y2 = fy
             if shift {
-                let a = e.draft.duplicate()
-                constrain_draft(mut a, true)
-                e.draft = a
+                let bounds = FBox.new(0.0, 0.0, rw, rh)
+                constrain_draft(mut next, true, bounds)
             }
+            let changed = (next.x2 - e.draft.x2).abs() > 0.000001 || (next.y2 - e.draft.y2).abs() > 0.000001
+            if changed {
+                e.draft = next
+            }
+            changed
         },
     }
 }
 
 fn release_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
     if !e.has_draft { return }
-    motion_canvas(mut e, x, y, shift)
+    let _ = motion_canvas(mut e, x, y, shift)
     let dx = (e.draft.x2 - e.draft.x1).abs()
     let dy = (e.draft.y2 - e.draft.y1).abs()
     let keep = match e.tool {
@@ -764,26 +896,8 @@ fn do_pin(mut e: Editor) -> Option<EditorResult> needs { Cr } {
 fn trigger(mut e: Editor, btn: EditorButton) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match btn {
         .Tool(t) => set_tool(mut e, t),
-        .Color(i) => {
-            e.color_idx = i
-            if e.has_draft {
-                e.draft.color = palette_color(i)
-            } else {
-                restyle_selected_color(mut e, palette_color(i))
-            }
-        },
-        .Size(i) => {
-            e.size_idx = i
-            if e.has_draft {
-                match e.tool {
-                    .Number => e.draft.width = number_radius(i),
-                    .Text => e.draft.width = text_size(i),
-                    _ => e.draft.width = stroke_size(i),
-                }
-            } else {
-                restyle_selected_size(mut e, i)
-            }
-        },
+        .Color(i) => apply_color(mut e, i),
+        .Size(i) => apply_size(mut e, i),
         .Undo => undo(mut e),
         .Redo => redo(mut e),
         .Copy => return do_copy(mut e),
@@ -840,81 +954,92 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     let tx = e.toolbar.x
     let ty = e.toolbar.y
     let tw = e.toolbar.w
-    let th = e.toolbar.h
+    let s = if tw > 0.0 { tw / TOOLBAR_W } else { 1.0 }
     let rad = 18.0
 
+    c.save()
+    c.translate(tx, ty)
+    Cr.scale(c.cr, s, s)
+
     // One elevation shadow: the toolbar floats over unknown screenshot content.
-    c.fill_round_rect(tx, ty + 6.0, tw, th, rad, color_black(), 0.30)
-    c.fill_round_rect(tx - 1.0, ty + 1.0, tw + 2.0, th + 1.0, rad + 1.0, color_black(), 0.10)
+    c.fill_round_rect(0.0, 6.0, TOOLBAR_W, TOOLBAR_H, rad, color_black(), 0.30)
+    c.fill_round_rect(-1.0, 1.0, TOOLBAR_W + 2.0, TOOLBAR_H + 1.0, rad + 1.0, color_black(), 0.10)
 
     // Dark graphite panel, a faint top-to-bottom shift, crisp hairline rim.
     let panel_top = Rgba { r: 34, g: 36, b: 44, a: 255 }
     let panel_bot = Rgba { r: 22, g: 23, b: 29, a: 255 }
-    c.fill_round_vgrad(tx, ty, tw, th, rad, panel_top, 0.98, panel_bot, 0.98)
-    c.stroke_round_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, rad - 0.5, 1.0, color_white(), 0.10)
-    c.line(tx + rad, ty + 1.0, tx + tw - rad, ty + 1.0, 1.0, color_white(), 0.14)
+    c.fill_round_vgrad(0.0, 0.0, TOOLBAR_W, TOOLBAR_H, rad, panel_top, 0.98, panel_bot, 0.98)
+    c.stroke_round_rect(0.5, 0.5, TOOLBAR_W - 1.0, TOOLBAR_H - 1.0, rad - 0.5, 1.0, color_white(), 0.10)
+    c.line(rad, 1.0, TOOLBAR_W - rad, 1.0, 1.0, color_white(), 0.14)
 
     // Recessed wells group the colour swatches and the stroke-size presets.
-    c.fill_round_rect(tx + 9.0, ty + 51.5, 232.0, 31.0, 12.0, color_black(), 0.24)
-    c.stroke_round_rect(tx + 9.5, ty + 52.0, 231.0, 30.0, 11.5, 1.0, color_white(), 0.06)
-    c.fill_round_rect(tx + 250.0, ty + 51.5, 116.0, 31.0, 12.0, color_black(), 0.24)
-    c.stroke_round_rect(tx + 250.5, ty + 52.0, 115.0, 30.0, 11.5, 1.0, color_white(), 0.06)
+    c.fill_round_rect(SWATCH_WELL_X, SWATCH_WELL_Y, SWATCH_WELL_W, WELL_H, 12.0, color_black(), 0.24)
+    c.stroke_round_rect(SWATCH_WELL_X + 0.5, SWATCH_WELL_Y + 0.5, SWATCH_WELL_W - 1.0, WELL_H - 1.0, 11.5, 1.0, color_white(), 0.06)
+    c.fill_round_rect(SIZE_WELL_X, SWATCH_WELL_Y, SIZE_WELL_W, WELL_H, 12.0, color_black(), 0.24)
+    c.stroke_round_rect(SIZE_WELL_X + 0.5, SWATCH_WELL_Y + 0.5, SIZE_WELL_W - 1.0, WELL_H - 1.0, 11.5, 1.0, color_white(), 0.06)
 
     // Quiet row separators.
-    c.line(tx + 416.5, ty + 19.0, tx + 416.5, ty + 43.0, 1.0, color_white(), 0.08)
-    c.line(tx + 511.5, ty + 19.0, tx + 511.5, ty + 43.0, 1.0, color_white(), 0.08)
+    c.line(SEP1_X, SEP_TOP, SEP1_X, SEP_BOTTOM, 1.0, color_white(), 0.08)
+    c.line(SEP2_X, SEP_TOP, SEP2_X, SEP_BOTTOM, 1.0, color_white(), 0.08)
 
     for it in e.toolbar.items {
-        let hovered = match e.hover { .Some(h) => h.same(it.id), .None => false }
-        let pressed = match e.pressed { .Some(p) => p.same(it.id), .None => false }
-        match it.id {
+        let li = ToolbarItem {
+            id: it.id,
+            x: (it.x - tx) / s,
+            y: (it.y - ty) / s,
+            w: it.w / s,
+            h: it.h / s,
+        }
+        let hovered = match e.hover { .Some(h) => h.same(li.id), .None => false }
+        let pressed = match e.pressed { .Some(p) => p.same(li.id), .None => false }
+        match li.id {
             .Tool(t) => {
                 let selected = e.tool == t
-                let cx = it.x + it.w / 2.0
-                let cy = it.y + it.h / 2.0
+                let cx = li.x + li.w / 2.0
+                let cy = li.y + li.h / 2.0
                 if selected {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_primary(), 1.0)
-                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_black(), 0.14) }
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.18)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_primary(), 1.0)
+                    if pressed { c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_black(), 0.14) }
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 9.5, 1.0, color_white(), 0.18)
                 } else if pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.14)
                 } else if hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
                 let a = if selected { 1.0 } else if hovered { 0.95 } else { 0.82 }
                 draw_icon_tool(mut c, t, cx, cy, color_white(), a)
             },
             .Undo => {
                 let enabled = e.undo.len() > 0
-                let cx = it.x + it.w / 2.0
-                let cy = it.y + it.h / 2.0
+                let cx = li.x + li.w / 2.0
+                let cy = li.y + li.h / 2.0
                 if enabled && pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.14)
                 } else if enabled && hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
                 draw_icon(mut c, .Undo, cx, cy, 22.0, color_white(), if enabled { 0.82 } else { 0.26 })
             },
             .Redo => {
                 let enabled = e.redo.len() > 0
-                let cx = it.x + it.w / 2.0
-                let cy = it.y + it.h / 2.0
+                let cx = li.x + li.w / 2.0
+                let cy = li.y + li.h / 2.0
                 if enabled && pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.14)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.14)
                 } else if enabled && hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.0, color_white(), 0.07)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 9.5, 1.0, color_white(), 0.09)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 10.0, color_white(), 0.07)
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 9.5, 1.0, color_white(), 0.09)
                 }
                 draw_icon(mut c, .Redo, cx, cy, 22.0, color_white(), if enabled { 0.82 } else { 0.26 })
             },
-            .Copy => draw_action(mut c, it, "Copy", .Copy, true, hovered, pressed),
-            .Save => draw_action(mut c, it, "Save", .DownloadSimple, false, hovered, pressed),
-            .Pin => draw_action(mut c, it, "Pin", .PushPin, false, hovered, pressed),
+            .Copy => draw_action(mut c, li, "Copy", .Copy, true, hovered, pressed),
+            .Save => draw_action(mut c, li, "Save", .DownloadSimple, false, hovered, pressed),
+            .Pin => draw_action(mut c, li, "Pin", .PushPin, false, hovered, pressed),
             .Color(i) => {
-                let cx = it.x + it.w / 2.0
-                let cy = it.y + it.h / 2.0
+                let cx = li.x + li.w / 2.0
+                let cy = li.y + li.h / 2.0
                 let selected = e.color_idx == i
                 if selected {
                     c.ring(cx, cy, 11.2, 2.2, color_white(), 0.98)
@@ -926,18 +1051,18 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
                 c.ring(cx, cy, 8.6, 1.0, color_black(), 0.28)
             },
             .Size(i) => {
-                let cx = it.x + it.w / 2.0
-                let cy = it.y + it.h / 2.0
+                let cx = li.x + li.w / 2.0
+                let cy = li.y + li.h / 2.0
                 let selected = e.size_idx == i
                 if selected {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_primary(), 1.0)
-                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_black(), 0.14) }
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 8.5, 1.0, color_white(), 0.18)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 9.0, color_primary(), 1.0)
+                    if pressed { c.fill_round_rect(li.x, li.y, li.w, li.h, 9.0, color_black(), 0.14) }
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 8.5, 1.0, color_white(), 0.18)
                 } else if pressed {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_white(), 0.14)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 9.0, color_white(), 0.14)
                 } else if hovered {
-                    c.fill_round_rect(it.x, it.y, it.w, it.h, 9.0, color_white(), 0.07)
-                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 8.5, 1.0, color_white(), 0.09)
+                    c.fill_round_rect(li.x, li.y, li.w, li.h, 9.0, color_white(), 0.07)
+                    c.stroke_round_rect(li.x + 0.5, li.y + 0.5, li.w - 1.0, li.h - 1.0, 8.5, 1.0, color_white(), 0.09)
                 }
                 c.circle(cx, cy, 3.0 + i.to_f64() * 2.0, color_white(), if selected { 1.0 } else if hovered { 0.92 } else { 0.80 })
             },
@@ -945,10 +1070,10 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     }
 
     // Contextual tip: tool name, keycap, description.
-    let tip_x = tx + 388.0
+    let tip_x = HINT_X
     c.save()
-    c.clip_rect(tx + 380.0, ty + 52.0, tw - 380.0 - 10.0, 28.0)
-    let cy = ty + 67.0
+    c.clip_rect(HINT_CLIP_X, HINT_CLIP_Y, TOOLBAR_W - HINT_CLIP_X - 10.0, HINT_CLIP_H)
+    let cy = HINT_CY
     let name_s = e.tool.name()
     let name_w = c.text_width(12.0, name_s, true)
     c.text_mid(tip_x, cy, 12.0, name_s, color_white(), 0.94, true)
@@ -959,6 +1084,7 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
     c.text_mid_centered(kx + kw / 2.0, cy, 10.5, e.tool.shortcut(), color_white(), 0.74, true)
     let desc = tool_tip(e.tool)
     c.text_mid(kx + kw + 8.0, cy, 12.0, desc, color_white(), 0.62, false)
+    c.restore()
     c.restore()
 }
 
@@ -1023,7 +1149,8 @@ fn highlight_polyline(mut c: Canvas, pts: Vec<Point>, ox: f64, oy: f64) needs { 
     for i in 1..n {
         Cr.line_to(c.cr, pts[i].x + ox, pts[i].y + oy)
     }
-    Cr.set_source_rgba(c.cr, 59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 0.82)
+    let blue = color_blue()
+    Cr.set_source_rgba(c.cr, blue.r.to_f64() / 255.0, blue.g.to_f64() / 255.0, blue.b.to_f64() / 255.0, 0.82)
     Cr.set_line_width(c.cr, 1.8)
     Cr.set_line_cap(c.cr, CAP_ROUND)
     Cr.set_line_join(c.cr, JOIN_ROUND)
@@ -1119,7 +1246,7 @@ priv fn draw_region_handles(mut c: Canvas, area: Rect, hovered: Handle, active: 
     }
 }
 
-fn render_editor(e: Editor, mut c: Canvas) needs { Cr } {
+fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
     let wf = c.w.to_f64()
     let hf = c.h.to_f64()
     let rx = e.area.x.to_f64()
@@ -1136,11 +1263,12 @@ fn render_editor(e: Editor, mut c: Canvas) needs { Cr } {
     c.save()
     c.translate(rx, ry)
     c.clip_rect(0.0, 0.0, rw, rh)
-    for a in e.annotations {
-        draw_annotation(mut c, a, e.base)
+    for i in 0..e.annotations.len() {
+        let a = e.annotations[i]
+        draw_annotation_cached(mut c, a, e.base, mut e.censor_cache, i)
     }
     if e.has_draft {
-        draw_annotation(mut c, e.draft, e.base)
+        draw_annotation_cached(mut c, e.draft, e.base, mut e.censor_cache, e.annotations.len())
     }
     if e.text_active {
         let size = text_size(e.size_idx)
@@ -1202,7 +1330,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
     let w = screen.w.to_u32()
     let h = screen.h.to_u32()
     let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
-    let tbounds = toolbar_bounds(mons, area, screen.w, screen.h)
+    let tbounds = monitor_for_area(mons, area, screen.w.to_i64(), screen.h.to_i64())
     let toolbar = build_toolbar(area, tbounds)
     let mask = KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | LEAVE_WINDOW_MASK
     let .Some(ws) = AppWindow.open(screen.d, screen.root, 0, 0, w, h, mask, XC_CROSSHAIR) else { return EditorResult.Cancelled }
@@ -1253,6 +1381,8 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
         area_origin: area,
         hover_area_handle: Handle.None,
         hover_area_inside: false,
+        nudge_active: false,
+        censor_cache: [],
         config: cfg,
     }
 
@@ -1271,6 +1401,12 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let ctrl = (state & CONTROL_MASK) != 0u32
                 let shift = (state & SHIFT_MASK) != 0u32
                 let alt = (state & MOD1_MASK) != 0u32
+                let ksym = key.keysym
+                let is_arrow = ksym == KEY_LEFT || ksym == KEY_RIGHT || ksym == KEY_UP || ksym == KEY_DOWN
+                // Any key other than an arrow nudge ends a held-key undo burst.
+                if !(is_arrow && e.tool is .Select && !ctrl && !e.text_active && !e.show_help) {
+                    e.nudge_active = false
+                }
                 if e.show_help {
                     // Any key closes the shortcut card without firing its action.
                     e.show_help = false
@@ -1303,7 +1439,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                     }
                     dirty = true
                 } else {
-                    let k = key.keysym
+                    let k = ksym
                     if k == KEY_ESCAPE {
                         if e.tool is .Select && e.sel_idx is .Some(_) {
                             clear_edit_selection(mut e)
@@ -1338,7 +1474,10 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                                 move_selection(e.area, ix, iy, full)
                             }
                             if na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h {
-                                push_undo(mut e)
+                                if !e.nudge_active {
+                                    push_undo(mut e)
+                                }
+                                e.nudge_active = true
                                 apply_area(mut e, na)
                             }
                             update_select_hover(mut e, e.mouse_x, e.mouse_y)
@@ -1365,20 +1504,13 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                         }
                         dirty = true
                     } else if k == 0x5bu64 { // [
-                        if e.size_idx > 0 { e.size_idx -= 1 }
-                        if !e.has_draft { restyle_selected_size(mut e, e.size_idx) }
+                        if e.size_idx > 0 { apply_size(mut e, e.size_idx - 1) }
                         dirty = true
                     } else if k == 0x5du64 { // ]
-                        if e.size_idx < 2 { e.size_idx += 1 }
-                        if !e.has_draft { restyle_selected_size(mut e, e.size_idx) }
+                        if e.size_idx < 2 { apply_size(mut e, e.size_idx + 1) }
                         dirty = true
                     } else if k >= 0x31u64 && k <= 0x38u64 { // 1..8
-                        e.color_idx = k - 0x31u64
-                        if e.has_draft {
-                            e.draft.color = palette_color(e.color_idx)
-                        } else {
-                            restyle_selected_color(mut e, palette_color(e.color_idx))
-                        }
+                        apply_color(mut e, k - 0x31u64)
                         dirty = true
                     } else if k >= 0x61u64 && k <= 0x7au64 {
                         let ch = k.to_u8()
@@ -1397,6 +1529,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
+                e.nudge_active = false
                 if e.show_help {
                     e.show_help = false
                     dirty = true
@@ -1429,6 +1562,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
+                e.nudge_active = false
                 if btn == BUTTON_LEFT {
                     match e.pressed {
                         .Some(pid) => {
@@ -1459,6 +1593,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
+                e.nudge_active = false
                 let new_hover = item_at(e, x, y)
                 match e.hover {
                     .Some(old) => match new_hover { .Some(nh) => { if !old.same(nh) { e.hover = new_hover; dirty = true } }, .None => { e.hover = .None; dirty = true } },
@@ -1466,8 +1601,9 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 }
                 if e.tool is .Select {
                     if e.edit_drag != .None {
-                        motion_select(mut e, x, y)
-                        dirty = true
+                        if motion_select(mut e, x, y) {
+                            dirty = true
+                        }
                     } else {
                         let old_h = e.hover_edit_handle
                         let old_in = e.hover_edit_inside
@@ -1481,10 +1617,12 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                     }
                 } else if e.has_draft {
                     let shift = (ev_state(ev) & SHIFT_MASK) != 0u32
-                    motion_canvas(mut e, x, y, shift)
-                    dirty = true
+                    if motion_canvas(mut e, x, y, shift) {
+                        dirty = true
+                    }
                 }
             } else if typ == EVENT_LEAVE_NOTIFY {
+                e.nudge_active = false
                 if e.hover is .Some(_) {
                     e.hover = .None
                     dirty = true
@@ -1513,11 +1651,11 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
         let want = desired_cursor(e)
         if want != e.cursor_shape {
             e.cursor_shape = want
-            let _ = set_cursor(screen.d, ws.win, want)
+            set_cursor(screen.d, ws.win, want)
         }
 
         if dirty {
-            render_editor(e, mut ws.canvas)
+            render_editor(mut e, mut ws.canvas)
             ws.present()
             dirty = false
         }

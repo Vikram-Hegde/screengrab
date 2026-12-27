@@ -1,0 +1,337 @@
+/// Tests for the editor model: undo coalescing, text drafts, restyling,
+/// censor-patch caching, toolbar scaling and shape-aware geometry.
+namespace screengrab
+
+priv fn editor_test_editor(area: Rect) -> Editor {
+    let shot = Bitmap.new(400, 300)
+    let base = shot.crop(area)
+    let mons: Vec<Rect> = []
+    mons.push(Rect.new(0, 0, 400, 300))
+    let bounds = Rect.new(0, 0, 400, 300)
+    let toolbar = build_toolbar(area, bounds)
+    Editor {
+        shot,
+        base,
+        area,
+        screen_w: 400,
+        screen_h: 300,
+        monitors: mons,
+        annotations: [],
+        undo: [],
+        redo: [],
+        has_draft: false,
+        draft: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
+        tool: .Select,
+        color_idx: 0,
+        size_idx: 1,
+        text_active: false,
+        text_buf: "",
+        text_x: 0.0,
+        text_y: 0.0,
+        mouse_x: area.x + area.w / 2,
+        mouse_y: area.y + area.h / 2,
+        hover: .None,
+        pressed: .None,
+        toolbar,
+        toast: .None,
+        toast_until: 0,
+        cursor_shape: XC_LEFT_PTR,
+        show_help: false,
+        sel_idx: .None,
+        edit_drag: EditDrag.None,
+        edit_origin: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
+        edit_box: FBox.new(0.0, 0.0, 0.0, 0.0),
+        edit_handle: Handle.None,
+        edit_press_x: 0.0,
+        edit_press_y: 0.0,
+        edit_off_x: 0.0,
+        edit_off_y: 0.0,
+        edit_changed: false,
+        hover_edit_handle: Handle.None,
+        hover_edit_inside: false,
+        area_origin: area,
+        hover_area_handle: Handle.None,
+        hover_area_inside: false,
+        nudge_active: false,
+        censor_cache: [],
+        config: OutputConfig { save_path: "", save_dir: "", file_name: "" },
+    }
+}
+
+priv fn editor_test_rect(x: f64, y: f64, w: f64, h: f64) -> Annotation {
+    let a = Annotation.make(.Rect, color_white(), stroke_size(1))
+    a.x1 = x
+    a.y1 = y
+    a.x2 = x + w
+    a.y2 = y + h
+    a
+}
+
+test "undo and redo are ignored while a text draft is active" {
+    let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+    let r = editor_test_rect(20.0, 20.0, 80.0, 50.0)
+    e.annotations.push(r)
+    e.sel_idx = .Some(0)
+    push_undo(mut e)
+    e.annotations.push(editor_test_rect(120.0, 20.0, 40.0, 40.0))
+    e.tool = .Text
+    e.text_active = true
+    e.text_buf = "draft"
+    e.text_x = 10.0
+    e.text_y = 10.0
+    undo(mut e)
+    assert e.text_active
+    assert e.text_buf == "draft"
+    assert e.annotations.len() == 2
+    assert e.undo.len() == 1
+    // Redo is guarded the same way.
+    e.redo.push(take_snapshot(e))
+    redo(mut e)
+    assert e.text_active && e.text_buf == "draft"
+    assert e.redo.len() == 1
+}
+
+test "no-op restyles leave undo and redo alone; size shortcuts update drafts" {
+    let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+    let r = editor_test_rect(20.0, 20.0, 80.0, 50.0)
+    r.color = palette_color(0)
+    e.annotations.push(r)
+    e.sel_idx = .Some(0)
+    e.redo.push(Snapshot { area: e.area, annotations: clone_annotations(e.annotations) })
+    // Re-picking the same colour is a no-op.
+    restyle_selected_color(mut e, palette_color(0))
+    assert e.undo.len() == 0 && e.redo.len() == 1
+    // A different colour pushes one undo and clears redo.
+    restyle_selected_color(mut e, palette_color(2))
+    assert e.undo.len() == 1 && e.redo.len() == 0
+    assert e.annotations[0].color == palette_color(2)
+
+    let e2 = editor_test_editor(Rect.new(0, 0, 300, 200))
+    let r2 = editor_test_rect(20.0, 20.0, 80.0, 50.0)
+    r2.width = stroke_size(1)
+    e2.annotations.push(r2)
+    e2.sel_idx = .Some(0)
+    e2.size_idx = 1
+    e2.redo.push(Snapshot { area: e2.area, annotations: clone_annotations(e2.annotations) })
+    apply_size(mut e2, 1)
+    assert e2.undo.len() == 0 && e2.redo.len() == 1
+    assert e2.annotations[0].width == stroke_size(1)
+    apply_size(mut e2, 2)
+    assert e2.undo.len() == 1 && e2.redo.len() == 0
+    assert e2.annotations[0].width == stroke_size(2)
+
+    // With a draft alive, [ and ] (through apply_size) resize the draft.
+    let e3 = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e3.has_draft = true
+    e3.tool = .Censor
+    e3.draft = Annotation.make(.Censor, palette_color(0), stroke_size(1))
+    apply_size(mut e3, 2)
+    assert e3.size_idx == 2 && e3.draft.width == stroke_size(2)
+    apply_size(mut e3, 0)
+    assert e3.draft.width == stroke_size(0)
+    e3.tool = .Number
+    apply_size(mut e3, 2)
+    assert e3.draft.width == number_radius(2)
+    e3.tool = .Text
+    apply_size(mut e3, 1)
+    assert e3.draft.width == text_size(1)
+    apply_color(mut e3, 3)
+    assert e3.color_idx == 3 && e3.draft.color == palette_color(3)
+}
+
+test "consecutive nudges coalesce into one undo entry" {
+    let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e.annotations.push(editor_test_rect(50.0, 50.0, 40.0, 30.0))
+    e.sel_idx = .Some(0)
+    nudge_selected(mut e, 1.0, 0.0)
+    nudge_selected(mut e, 1.0, 0.0)
+    nudge_selected(mut e, 0.0, 1.0)
+    assert e.annotations[0].x1 == 52.0 && e.annotations[0].y1 == 51.0
+    assert e.undo.len() == 1
+    undo(mut e)
+    assert e.annotations[0].x1 == 50.0 && e.annotations[0].y1 == 50.0
+    assert e.undo.len() == 0 && e.redo.len() == 1
+
+    // A different undoable action ends the burst, so the next nudge is new.
+    let e2 = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e2.annotations.push(editor_test_rect(50.0, 50.0, 40.0, 30.0))
+    e2.sel_idx = .Some(0)
+    nudge_selected(mut e2, 1.0, 0.0)
+    nudge_selected(mut e2, 1.0, 0.0)
+    assert e2.undo.len() == 1
+    restyle_selected_color(mut e2, palette_color(1))
+    assert e2.undo.len() == 2
+    nudge_selected(mut e2, 1.0, 0.0)
+    assert e2.undo.len() == 3
+    assert e2.annotations[0].x1 == 53.0
+}
+
+test "capture-area handles only claim their drawn 8px squares" {
+    let area = Rect.new(100, 100, 200, 100)
+    assert capture_handle_at(area, 100, 100) is .TL
+    assert capture_handle_at(area, 104, 104) is .TL
+    assert capture_handle_at(area, 108, 100) is .None
+    assert capture_handle_at(area, 200, 96) is .T
+    assert capture_handle_at(area, 200, 94) is .None
+    // An annotation near the region corner is selectable just outside the handle.
+    let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e.annotations.push(editor_test_rect(1.0, 1.0, 39.0, 39.0))
+    press_select(mut e, 8, 1)
+    assert e.sel_idx is .Some(0) && e.edit_drag is .Move
+    // With nothing selected, the drawn corner handle still resizes the area.
+    clear_edit_selection(mut e)
+    press_select(mut e, 0, 0)
+    assert e.sel_idx is .None && e.edit_drag is .ResizeArea && e.edit_handle is .TL
+}
+
+test "toolbar scales down to stay inside narrow monitors" {
+    let bounds = Rect.new(0, 0, 640, 480)
+    let area = Rect.new(100, 100, 200, 150)
+    let tb = build_toolbar(area, bounds)
+    assert tb.w < TOOLBAR_W && tb.h < TOOLBAR_H
+    assert tb.w <= 640.0 - 16.0 + 0.001
+    assert tb.x >= 8.0 - 0.001 && tb.x + tb.w <= 640.0 - 8.0 + 0.001
+    assert tb.y >= 8.0 - 0.001 && tb.y + tb.h <= 480.0 - 8.0 + 0.001
+    let copy_x: i64 = 0
+    let copy_y: i64 = 0
+    let saw_copy = false
+    let saw_save = false
+    let saw_pin = false
+    for it in tb.items {
+        assert it.x >= tb.x - 0.001 && it.x + it.w <= tb.x + tb.w + 0.001
+        assert it.y >= tb.y - 0.001 && it.y + it.h <= tb.y + tb.h + 0.001
+        assert it.x >= 8.0 - 0.001 && it.x + it.w <= 640.0 - 8.0 + 0.001
+        if it.id.same(.Copy) {
+            saw_copy = true
+            copy_x = (it.x + it.w / 2.0).to_i64()
+            copy_y = (it.y + it.h / 2.0).to_i64()
+        }
+        if it.id.same(.Save) { saw_save = true }
+        if it.id.same(.Pin) { saw_pin = true }
+    }
+    assert saw_copy && saw_save && saw_pin
+    let e = editor_test_editor(area)
+    e.toolbar = tb
+    match item_at(e, copy_x, copy_y) {
+        .Some(b) => assert b.same(.Copy),
+        .None => assert false,
+    }
+    // Wide monitors keep the original 732x88 toolbar.
+    let wide = build_toolbar(Rect.new(100, 100, 500, 300), Rect.new(0, 0, 1920, 1080))
+    assert wide.w == TOOLBAR_W && wide.h == TOOLBAR_H
+}
+
+test "censor annotations reuse cached pixelated patches and invalidate on area change" {
+    provide { Cr } {
+        let base = Bitmap.new(40, 30)
+        for y in 0..30i64 {
+            for x in 0..40i64 {
+                base.set_pixel(x, y, Rgba { r: (x * 4).to_u8(), g: 80u8, b: 40u8, a: 255u8 })
+            }
+        }
+        let a = Annotation.make(.Censor, color_white(), 5.0)
+        a.x1 = 4.0
+        a.y1 = 4.0
+        a.x2 = 24.0
+        a.y2 = 20.0
+        let cache: Vec<CensorPatch> = []
+        let c = Canvas.new(40, 30)
+        draw_annotation_cached(mut c, a, base, mut cache, 0)
+        assert cache.len() == 1
+        assert cache[0].rect.x == 4 && cache[0].rect.y == 4
+        assert cache[0].rect.w == 20 && cache[0].rect.h == 16
+        let first_r = cache[0].patch.get_pixel(0, 0).r
+        // Drawing the same censor again reuses the cached patch entry.
+        draw_annotation_cached(mut c, a, base, mut cache, 0)
+        assert cache.len() == 1 && cache[0].patch.get_pixel(0, 0).r == first_r
+        // Moving/resizing the censor replaces the cached patch.
+        let moved = a.duplicate()
+        moved.x2 = 30.0
+        draw_annotation_cached(mut c, moved, base, mut cache, 0)
+        assert cache.len() == 1 && cache[0].rect.w == 26
+        // A populated cache is cleared when the editor re-crops its base.
+        let e = editor_test_editor(Rect.new(0, 0, 100, 80))
+        e.censor_cache.push(CensorPatch { rect: cache[0].rect, patch: cache[0].patch.duplicate() })
+        apply_area(mut e, Rect.new(10, 10, 100, 80))
+        assert e.censor_cache.len() == 0
+        c.release()
+    }
+}
+
+test "selection resize reaches the exact right and bottom screen edges" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let br = resize_selection(r, .BR, 5000, 5000, bounds)
+    assert br.right() == 800 && br.bottom() == 600 && br.w == 700 && br.h == 500
+    let tl = resize_selection(r, .TL, -5000, -5000, bounds)
+    assert tl.x == 0 && tl.y == 0 && tl.right() == 300 && tl.bottom() == 250
+}
+
+test "number radius and shift-square drafts stay inside the region" {
+    let bounds = FBox.new(0.0, 0.0, 100.0, 100.0)
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 20.0
+    n.y1 = 30.0
+    // Room to the nearest edge is min(20, 80, 30, 70) = 20.
+    assert resized_number(n, 100.0, 100.0, bounds).width == 20.0
+    let near = Annotation.make(.Number, color_white(), 14.0)
+    near.x1 = 2.0
+    near.y1 = 50.0
+    assert resized_number(near, 50.0, 50.0, bounds).width == 2.0
+
+    let sq = Annotation.make(.Rect, color_white(), 5.0)
+    sq.x1 = 80.0
+    sq.y1 = 95.0
+    sq.x2 = 99.0
+    sq.y2 = 100.0
+    constrain_draft(mut sq, true, bounds)
+    assert sq.x2 == 85.0 && sq.y2 == 100.0
+    let neg = Annotation.make(.Censor, color_white(), 5.0)
+    neg.x1 = 3.0
+    neg.y1 = 10.0
+    neg.x2 = 0.0
+    neg.y2 = 6.0
+    constrain_draft(mut neg, true, bounds)
+    assert neg.x2 == 0.0 && neg.y2 == 7.0
+}
+
+priv fn editor_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.05
+}
+
+test "ellipse diagonal and edge resize handles track the pointer" {
+    let e = Annotation.make(.Ellipse, color_white(), 4.0)
+    e.x1 = 50.0
+    e.y1 = 40.0
+    e.x2 = 150.0
+    e.y2 = 140.0
+    let bounds = FBox.new(0.0, 0.0, 400.0, 300.0)
+    let old_box = annotation_box(e)
+
+    // Diagonal BR handle sits on the curve; dragging it by (+10, +10) keeps it
+    // under the pointer after resize.
+    let (hx, hy) = shape_handle_point(e, .BR)
+    assert editor_near(hx, 100.0 + 50.0 * 0.7071067811865476)
+    assert editor_near(hy, 90.0 + 50.0 * 0.7071067811865476)
+    let (tx, ty) = shape_resize_target(e, .BR, hx + 10.0, hy + 10.0)
+    let nb = resize_box_f(old_box, .BR, tx, ty, bounds)
+    let r = resized_annotation(e, old_box, nb, .BR)
+    let (rx, ry) = shape_handle_point(r, .BR)
+    assert editor_near(rx, hx + 10.0) && editor_near(ry, hy + 10.0)
+
+    // Diagonal TL handle tracks an uneven drag too.
+    let (tlx, tly) = shape_handle_point(e, .TL)
+    let (ttx, tty) = shape_resize_target(e, .TL, tlx - 7.0, tly - 5.0)
+    let nbt = resize_box_f(old_box, .TL, ttx, tty, bounds)
+    let rt = resized_annotation(e, old_box, nbt, .TL)
+    let (rtx, rty) = shape_handle_point(rt, .TL)
+    assert editor_near(rtx, tlx - 7.0) && editor_near(rty, tly - 5.0)
+
+    // Edge R handle maps directly to the raw right edge.
+    let (erx, ery) = shape_handle_point(e, .R)
+    let (etx, ety) = shape_resize_target(e, .R, erx + 12.0, ery)
+    let nbe = resize_box_f(old_box, .R, etx, ety, bounds)
+    let re = resized_annotation(e, old_box, nbe, .R)
+    let (nex, ney) = shape_handle_point(re, .R)
+    assert editor_near(nex, erx + 12.0) && editor_near(ney, ery)
+}

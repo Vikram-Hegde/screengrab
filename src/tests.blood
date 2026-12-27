@@ -205,33 +205,34 @@ test "tool shortcuts are unique and cover all tools" {
 }
 
 test "shift constrains shapes and lines" {
+    let big = FBox.new(0.0, 0.0, 1000.0, 1000.0)
     let r = Annotation.make(.Rect, color_white(), 5.0)
     r.x1 = 10.0; r.y1 = 20.0; r.x2 = 110.0; r.y2 = 50.0
-    constrain_draft(mut r, true)
+    constrain_draft(mut r, true, big)
     assert (r.x2 - r.x1).abs() == 100.0 && (r.y2 - r.y1).abs() == 100.0
     let e = Annotation.make(.Ellipse, color_white(), 5.0)
     e.x1 = 100.0; e.y1 = 100.0; e.x2 = 70.0; e.y2 = 60.0
-    constrain_draft(mut e, true)
+    constrain_draft(mut e, true, big)
     assert (e.x2 - e.x1).abs() == 40.0 && (e.y2 - e.y1).abs() == 40.0
     // Horizontal snap.
     let l = Annotation.make(.Line, color_white(), 5.0)
     l.x1 = 0.0; l.y1 = 0.0; l.x2 = 100.0; l.y2 = 10.0
-    constrain_draft(mut l, true)
+    constrain_draft(mut l, true, big)
     assert l.y2 == 0.0 && l.x2 == 100.0
     // Vertical snap.
     let v = Annotation.make(.Arrow, color_white(), 5.0)
     v.x1 = 50.0; v.y1 = 50.0; v.x2 = 55.0; v.y2 = 0.0
-    constrain_draft(mut v, true)
+    constrain_draft(mut v, true, big)
     assert v.x2 == 50.0 && v.y2 == 0.0
     // Diagonal snap.
     let d = Annotation.make(.Arrow, color_white(), 5.0)
     d.x1 = 0.0; d.y1 = 0.0; d.x2 = 30.0; d.y2 = 40.0
-    constrain_draft(mut d, true)
+    constrain_draft(mut d, true, big)
     assert d.x2 == 40.0 && d.y2 == 40.0
     // Without shift nothing changes.
     let n = Annotation.make(.Rect, color_white(), 5.0)
     n.x1 = 0.0; n.y1 = 0.0; n.x2 = 30.0; n.y2 = 10.0
-    constrain_draft(mut n, false)
+    constrain_draft(mut n, false, big)
     assert n.x2 == 30.0 && n.y2 == 10.0
 }
 
@@ -452,7 +453,7 @@ test "resize_selection keeps the opposite corner or edge fixed" {
     assert min_tl.right() == 300 && min_tl.bottom() == 250 && min_tl.w == MIN_SELECTION && min_tl.h == MIN_SELECTION
     // Pointer outside the screen clamps to the screen edge.
     let out = resize_selection(r, .BR, 5000, 5000, b)
-    assert out.right() == 799 && out.bottom() == 599
+    assert out.right() == 800 && out.bottom() == 600
 }
 
 test "resize_edges grows and shrinks only the right and bottom edges" {
@@ -771,7 +772,7 @@ test "moved_endpoint and resized_number edit the line and marker directly" {
     let n = Annotation.make(.Number, color_white(), 14.0)
     n.x1 = 100.0; n.y1 = 80.0
     assert resized_number(n, 120.0, 80.0, bounds).width == 20.0
-    assert resized_number(n, 300.0, 80.0, bounds).width == 140.0
+    assert resized_number(n, 300.0, 80.0, bounds).width == 70.0
     assert resized_number(n, 101.0, 80.0, bounds).width == 5.0
     assert n.width == 14.0
 }

@@ -76,10 +76,11 @@ pub fn handle_cursor(h: Handle) -> u32 {
     }
 }
 
-/// Clamps `(x, y)` into the inclusive pixel range of `bounds`.
+/// Clamps `(x, y)` to the screen edge of `bounds` (matching [[resize_edges]],
+/// where right/bottom are exclusive edges but a resize may end on them).
 fn clamp_pt(x: i64, y: i64, bounds: Rect) -> (i64, i64) {
-    let cx = if x < bounds.x { bounds.x } else if x > bounds.right() - 1 { bounds.right() - 1 } else { x }
-    let cy = if y < bounds.y { bounds.y } else if y > bounds.bottom() - 1 { bounds.bottom() - 1 } else { y }
+    let cx = if x < bounds.x { bounds.x } else if x > bounds.right() { bounds.right() } else { x }
+    let cy = if y < bounds.y { bounds.y } else if y > bounds.bottom() { bounds.bottom() } else { y }
     (cx, cy)
 }
 
