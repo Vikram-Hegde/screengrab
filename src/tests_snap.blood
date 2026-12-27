@@ -1,0 +1,121 @@
+/// Pure tests for magnetic snapping geometry: candidate lines, point and box
+/// snapping, guide filtering, and screen line collection.
+namespace screengrab
+
+priv fn expect_line(o: Option<SnapLine>) -> SnapLine {
+    let .Some(l) = o else {
+        assert false
+        SnapLine { axis: .X, pos: 0.0, kind: .Monitor }
+    }
+    l
+}
+
+test "append_rect_lines adds edges and centers on both axes" {
+    let lines: Vec<SnapLine> = []
+    append_rect_lines(mut lines, Rect.new(10, 20, 100, 60), .Window)
+    assert lines.len() == 6u64
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for l in lines {
+        assert l.kind is .Window
+        if l.axis is .X { xs.push(l.pos) } else { ys.push(l.pos) }
+    }
+    assert xs.len() == 3u64 && ys.len() == 3u64
+    assert xs[0] == 10.0 && xs[1] == 60.0 && xs[2] == 110.0
+    assert ys[0] == 20.0 && ys[1] == 50.0 && ys[2] == 80.0
+    // Empty boxes contribute no lines.
+    let none: Vec<SnapLine> = []
+    append_rect_lines(mut none, Rect.new(0, 0, 0, 10), .Window)
+    assert none.len() == 0u64
+}
+
+test "snap_axis picks the nearest matching line within the threshold" {
+    let lines: Vec<SnapLine> = []
+    lines.push(SnapLine { axis: .X, pos: 100.0, kind: .Window })
+    lines.push(SnapLine { axis: .X, pos: 106.0, kind: .Monitor })
+    lines.push(SnapLine { axis: .Y, pos: 900.0, kind: .Region })
+    // 103 is 3 from 100 and 3 from 106: the first line in order wins.
+    let a = snap_axis(103.0, lines, .X, SNAP_THRESHOLD)
+    assert a.value == 100.0 && expect_line(a.line).kind is .Window
+    let b = snap_axis(108.0, lines, .X, SNAP_THRESHOLD)
+    assert b.value == 106.0 && expect_line(b.line).kind is .Monitor
+    // Y-axis ignores the X lines and matches its own.
+    let c = snap_axis(904.0, lines, .Y, SNAP_THRESHOLD)
+    assert c.value == 900.0 && expect_line(c.line).kind is .Region
+    // Outside the threshold stays put without a guide.
+    let d = snap_axis(120.0, lines, .X, SNAP_THRESHOLD)
+    assert d.value == 120.0 && d.line is .None
+}
+
+test "snap_point snaps both axes and honours the enabled flag" {
+    let lines: Vec<SnapLine> = []
+    append_rect_lines(mut lines, Rect.new(50, 80, 200, 100), .Window)
+    let hit = snap_point(148.0, 177.0, lines, SNAP_THRESHOLD, true)
+    assert hit.x == 150.0 && hit.y == 180.0
+    assert expect_line(hit.guides.x).axis is .X && hit.guides.x is .Some(_)
+    assert expect_line(hit.guides.y).pos == 180.0
+    // Alt-style bypass returns the raw point and no guides.
+    let raw = snap_point(148.0, 177.0, lines, SNAP_THRESHOLD, false)
+    assert raw.x == 148.0 && raw.y == 177.0
+    assert raw.guides.x is .None && raw.guides.y is .None
+}
+
+test "snap_translate aligns box edges or centers and reports guides" {
+    let box = FBox.new(100.0, 100.0, 100.0, 80.0)
+    let lines2: Vec<SnapLine> = []
+    lines2.push(SnapLine { axis: .X, pos: 240.0, kind: .Window })
+    lines2.push(SnapLine { axis: .Y, pos: 190.0, kind: .Monitor })
+    let sm = snap_translate(box, 35.0, 26.0, lines2, SNAP_THRESHOLD, true)
+    // Box at dx=35 spans x 135..235 -> right snaps to 240 (dx=40).
+    assert sm.dx == 40.0 && expect_line(sm.guides.x).pos == 240.0
+    // Box at dy=26 spans y 126..206; no edge or center is within 7 of 190.
+    assert sm.dy == 26.0 && sm.guides.y is .None
+    // A nearby center line snaps via the center anchor.
+    let lines3: Vec<SnapLine> = []
+    lines3.push(SnapLine { axis: .Y, pos: 180.0, kind: .Region })
+    let sm2 = snap_translate(box, 0.0, 36.0, lines3, SNAP_THRESHOLD, true)
+    // At dy=36 box spans 136..216, center 176 -> snaps down 4 to 180.
+    assert sm2.dy == 40.0 && expect_line(sm2.guides.y).pos == 180.0
+    // Disabled bypass leaves the move untouched.
+    let off = snap_translate(box, 35.0, 26.0, lines2, SNAP_THRESHOLD, false)
+    assert off.dx == 35.0 && off.dy == 26.0
+    assert off.guides.x is .None && off.guides.y is .None
+}
+
+test "matching_box drops guides invalidated by clamping or minimum size" {
+    let gx = SnapLine { axis: .X, pos: 200.0, kind: .Window }
+    let gy = SnapLine { axis: .Y, pos: 300.0, kind: .Monitor }
+    let g = SnapGuides { x: .Some(gx), y: .Some(gy) }
+    // Box right edge is 200 and vertical center is 300, so both match.
+    let keep = g.matching_box(FBox.new(100.0, 290.0, 100.0, 20.0))
+    assert keep.x is .Some(_) && keep.y is .Some(_)
+    // Box moved away from x=200 and y=300: both guides drop.
+    let drop = g.matching_box(FBox.new(10.0, 10.0, 20.0, 20.0))
+    assert drop.x is .None && drop.y is .None
+    // Endpoint filtering and shifting.
+    let pt = g.matching_point(200.0, 123.0)
+    assert pt.x is .Some(_) && pt.y is .None
+    let shifted = g.shifted(50.0, -20.0)
+    assert expect_line(shifted.x).pos == 250.0 && expect_line(shifted.y).pos == 280.0
+    let same = SnapGuides.same(shifted, shifted.shifted(0.0, 0.0))
+    assert same
+    assert !SnapGuides.same(shifted, g)
+}
+
+test "screen_snap_lines includes monitors and windows but skips the excluded id" {
+    let mons: Vec<Rect> = []
+    mons.push(Rect.new(0, 0, 1920, 1080))
+    let wins: Vec<TopWindow> = []
+    wins.push(TopWindow { id: 1u64, x: 100, y: 100, w: 400, h: 300, override_redirect: false })
+    wins.push(TopWindow { id: 2u64, x: 500, y: 200, w: 300, h: 200, override_redirect: false })
+    let all = screen_snap_lines(mons, wins, 99u64, 1920u64, 1080u64)
+    // 6 per rect: 6 monitor + 6 window 1 + 6 window 2.
+    assert all.len() == 18u64
+    let filtered = screen_snap_lines(mons, wins, 1u64, 1920u64, 1080u64)
+    assert filtered.len() == 12u64
+    let found = false
+    for l in filtered {
+        if l.kind is .Window && l.axis is .X && l.pos == 500.0 { found = true }
+    }
+    assert found
+}

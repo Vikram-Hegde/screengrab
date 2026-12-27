@@ -19,12 +19,12 @@ priv fn editor_test_editor(area: Rect) -> Editor {
         annotations: [],
         undo: [],
         redo: [],
-        has_draft: false,
+        canvas: .Idle,
         draft: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
         tool: .Select,
         color_idx: 0,
+        custom_color: .None,
         size_idx: 1,
-        text_active: false,
         text_buf: "",
         text_x: 0.0,
         text_y: 0.0,
@@ -36,9 +36,8 @@ priv fn editor_test_editor(area: Rect) -> Editor {
         toast: .None,
         toast_until: 0,
         cursor_shape: XC_LEFT_PTR,
-        show_help: false,
+        help: .Hidden,
         sel_idx: .None,
-        edit_drag: EditDrag.None,
         edit_origin: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
         edit_box: FBox.new(0.0, 0.0, 0.0, 0.0),
         edit_handle: Handle.None,
@@ -52,8 +51,10 @@ priv fn editor_test_editor(area: Rect) -> Editor {
         area_origin: area,
         hover_area_handle: Handle.None,
         hover_area_inside: false,
-        nudge_active: false,
+        nudge: .Idle,
         censor_cache: [],
+        screen_lines: [],
+        guides: SnapGuides.none(),
         config: OutputConfig { save_path: "", save_dir: "", file_name: "" },
     }
 }
@@ -75,19 +76,19 @@ test "undo and redo are ignored while a text draft is active" {
     push_undo(mut e)
     e.annotations.push(editor_test_rect(120.0, 20.0, 40.0, 40.0))
     e.tool = .Text
-    e.text_active = true
+    e.canvas = .Typing
     e.text_buf = "draft"
     e.text_x = 10.0
     e.text_y = 10.0
     undo(mut e)
-    assert e.text_active
+    assert e.canvas is .Typing
     assert e.text_buf == "draft"
     assert e.annotations.len() == 2
     assert e.undo.len() == 1
     // Redo is guarded the same way.
     e.redo.push(take_snapshot(e))
     redo(mut e)
-    assert e.text_active && e.text_buf == "draft"
+    assert e.canvas is .Typing && e.text_buf == "draft"
     assert e.redo.len() == 1
 }
 
@@ -122,7 +123,7 @@ test "no-op restyles leave undo and redo alone; size shortcuts update drafts" {
 
     // With a draft alive, [ and ] (through apply_size) resize the draft.
     let e3 = editor_test_editor(Rect.new(0, 0, 300, 200))
-    e3.has_draft = true
+    e3.canvas = .Drafting
     e3.tool = .Censor
     e3.draft = Annotation.make(.Censor, palette_color(0), stroke_size(1))
     apply_size(mut e3, 2)
@@ -177,11 +178,11 @@ test "capture-area handles only claim their drawn 8px squares" {
     let e = editor_test_editor(Rect.new(0, 0, 300, 200))
     e.annotations.push(editor_test_rect(1.0, 1.0, 39.0, 39.0))
     press_select(mut e, 8, 1)
-    assert e.sel_idx is .Some(0) && e.edit_drag is .Move
+    assert e.sel_idx is .Some(0) && active_drag(e) is .Move
     // With nothing selected, the drawn corner handle still resizes the area.
     clear_edit_selection(mut e)
     press_select(mut e, 0, 0)
-    assert e.sel_idx is .None && e.edit_drag is .ResizeArea && e.edit_handle is .TL
+    assert e.sel_idx is .None && active_drag(e) is .ResizeArea && e.edit_handle is .TL
 }
 
 test "toolbar scales down to stay inside narrow monitors" {
@@ -216,7 +217,7 @@ test "toolbar scales down to stay inside narrow monitors" {
         .Some(b) => assert b.same(.Copy),
         .None => assert false,
     }
-    // Wide monitors keep the full 766x88 toolbar.
+    // Wide monitors keep the full 810x88 toolbar.
     let wide = build_toolbar(Rect.new(100, 100, 500, 300), Rect.new(0, 0, 1920, 1080))
     assert wide.w == TOOLBAR_W && wide.h == TOOLBAR_H
 }
@@ -240,6 +241,7 @@ test "censor annotations reuse cached pixelated patches and invalidate on area c
         assert cache.len() == 1
         assert cache[0].rect.x == 4 && cache[0].rect.y == 4
         assert cache[0].rect.w == 20 && cache[0].rect.h == 16
+        assert cache[0].tool is .Censor
         let first_r = cache[0].patch.get_pixel(0, 0).r
         // Drawing the same censor again reuses the cached patch entry.
         draw_annotation_cached(mut c, a, base, mut cache, 0)
@@ -249,9 +251,17 @@ test "censor annotations reuse cached pixelated patches and invalidate on area c
         moved.x2 = 30.0
         draw_annotation_cached(mut c, moved, base, mut cache, 0)
         assert cache.len() == 1 && cache[0].rect.w == 26
+        // Switching the same rect to Blur replaces the cached patch kind.
+        let blur = Annotation.make(.Blur, color_white(), 5.0)
+        blur.x1 = 4.0
+        blur.y1 = 4.0
+        blur.x2 = 24.0
+        blur.y2 = 20.0
+        draw_annotation_cached(mut c, blur, base, mut cache, 0)
+        assert cache[0].tool is .Blur && cache[0].rect.w == 20
         // A populated cache is cleared when the editor re-crops its base.
         let e = editor_test_editor(Rect.new(0, 0, 100, 80))
-        e.censor_cache.push(CensorPatch { rect: cache[0].rect, patch: cache[0].patch.duplicate() })
+        e.censor_cache.push(CensorPatch { rect: cache[0].rect, tool: .Censor, patch: cache[0].patch.duplicate() })
         apply_area(mut e, Rect.new(10, 10, 100, 80))
         assert e.censor_cache.len() == 0
         c.release()
@@ -265,6 +275,63 @@ test "selection resize reaches the exact right and bottom screen edges" {
     assert br.right() == 800 && br.bottom() == 600 && br.w == 700 && br.h == 500
     let tl = resize_selection(r, .TL, -5000, -5000, bounds)
     assert tl.x == 0 && tl.y == 0 && tl.right() == 300 && tl.bottom() == 250
+}
+
+test "area move snaps to monitor guides and alt bypasses snapping" {
+    let area = Rect.new(100, 100, 100, 100)
+    let e = editor_test_editor(area)
+    let lines: Vec<SnapLine> = []
+    append_rect_lines(mut lines, Rect.new(0, 0, 400, 300), .Monitor)
+    e.screen_lines = lines
+    e.canvas = .Selecting(.MoveArea)
+    e.area_origin = area
+    e.edit_press_x = 150.0
+    e.edit_press_y = 150.0
+    // Raw +94 puts the left edge at 194, which snaps to the monitor center 200.
+    let changed = motion_select(mut e, 244, 150, DragMods { snap: true, symmetric: false })
+    assert changed && e.area.x == 200
+    match e.guides.x {
+        .Some(g) => assert g.pos == 200.0,
+        .None => assert false,
+    }
+    // Holding Alt leaves the raw position untouched and shows no guide.
+    let e2 = editor_test_editor(area)
+    let lines2: Vec<SnapLine> = []
+    append_rect_lines(mut lines2, Rect.new(0, 0, 400, 300), .Monitor)
+    e2.screen_lines = lines2
+    e2.canvas = .Selecting(.MoveArea)
+    e2.area_origin = area
+    e2.edit_press_x = 150.0
+    e2.edit_press_y = 150.0
+    let _ = motion_select(mut e2, 244, 150, DragMods { snap: false, symmetric: false })
+    assert e2.area.x == 194 && e2.guides.x is .None
+}
+
+test "draft drawing snaps to existing annotation guides" {
+    let e = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e.tool = .Rect
+    e.annotations.push(editor_test_rect(100.0, 50.0, 80.0, 40.0))
+    press_canvas(mut e, 10, 10, true)
+    let _ = motion_canvas(mut e, 183, 92, false, true)
+    // stroke_size(1)=5 pads the box by 3.5, so its right/bottom are 183.5/93.5.
+    assert (e.draft.x2 - 183.5).abs() < 0.001
+    assert (e.draft.y2 - 93.5).abs() < 0.001
+    match e.guides.x {
+        .Some(g) => assert (g.pos - 183.5).abs() < 0.001,
+        .None => assert false,
+    }
+    match e.guides.y {
+        .Some(g) => assert (g.pos - 93.5).abs() < 0.001,
+        .None => assert false,
+    }
+    // Alt-bypassed drawing stays at the pointer.
+    let e2 = editor_test_editor(Rect.new(0, 0, 300, 200))
+    e2.tool = .Rect
+    e2.annotations.push(editor_test_rect(100.0, 50.0, 80.0, 40.0))
+    press_canvas(mut e2, 10, 10, false)
+    let _ = motion_canvas(mut e2, 183, 92, false, false)
+    assert e2.draft.x2 == 183.0 && e2.draft.y2 == 92.0
+    assert e2.guides.x is .None && e2.guides.y is .None
 }
 
 test "number radius and shift-square drafts stay inside the region" {
@@ -334,4 +401,40 @@ test "ellipse diagonal and edge resize handles track the pointer" {
     let re = resized_annotation(e, old_box, nbe, .R)
     let (nex, ney) = shape_handle_point(re, .R)
     assert editor_near(nex, erx + 12.0) && editor_near(ney, ery)
+}
+
+test "colour picker state, sampling and custom colour selection" {
+    let e = editor_test_editor(Rect.new(10, 20, 100, 80))
+    e.base.set_pixel(5, 5, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    assert e.canvas is .Idle
+    toggle_picker(mut e)
+    assert e.canvas is .Picking
+    // Inside the capture area samples the cropped base in region-local coords.
+    let sampled = pick_color_at(e, 15, 25)
+    assert sampled.r == 1u8 && sampled.g == 2u8 && sampled.b == 3u8
+    assert hex_color(sampled) == "#010203"
+    // A non-palette colour becomes the active custom colour.
+    apply_picked_color(mut e, sampled)
+    assert e.custom_color is .Some(_) && active_color(e) == sampled
+    // A palette colour selects its swatch and clears the custom colour.
+    apply_picked_color(mut e, palette_color(4))
+    assert e.color_idx == 4u64 && e.custom_color is .None && active_color(e) == palette_color(4)
+    toggle_picker(mut e)
+    assert e.canvas is .Idle
+    // G toggles off while picking (handled by state transitions, not booleans).
+    e.canvas = .Picking
+    toggle_picker(mut e)
+    assert e.canvas is .Idle
+}
+
+test "shift-drag area resize mirrors the opposite handle" {
+    let e = editor_test_editor(Rect.new(100, 100, 100, 100))
+    e.canvas = .Selecting(.ResizeArea)
+    e.area_origin = e.area
+    e.edit_handle = .BR
+    e.edit_press_x = 200.0
+    e.edit_press_y = 200.0
+    let _ = motion_select(mut e, 250, 250, DragMods { snap: false, symmetric: true })
+    // Centre stays (150,150); pointer at 250 mirrors to span 50..250.
+    assert e.area.x == 50 && e.area.y == 50 && e.area.w == 200 && e.area.h == 200
 }

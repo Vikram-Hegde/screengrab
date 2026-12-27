@@ -213,3 +213,18 @@ pub fn pick_window(wins: Vec<TopWindow>, x: i64, y: i64, exclude_id: u64, screen
 pub fn list_windows(d: Display, root: u64) -> Vec<TopWindow> needs { X11, std.Unsafe } {
     top_windows(d, root)
 }
+
+/// Alignment lines from every monitor and visible window edge/center.
+pub fn screen_snap_lines(monitors: Vec<Rect>, wins: Vec<TopWindow>, exclude_id: u64, screen_w: u64, screen_h: u64) -> Vec<SnapLine> {
+    let lines: Vec<SnapLine> = []
+    for m in monitors {
+        append_rect_lines(mut lines, m, .Monitor)
+    }
+    for w in wins {
+        if w.id == exclude_id { continue }
+        let .Some(raw) = top_to_rect(w, screen_w, screen_h) else { continue }
+        let r = trimmed_window_rect(raw, monitors)
+        append_rect_lines(mut lines, r, .Window)
+    }
+    lines
+}

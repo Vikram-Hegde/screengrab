@@ -239,6 +239,35 @@ pub fn load_last_region() -> Option<Rect> needs { std.sys.Fs, std.sys.Env } {
     .Some(Rect.new(x, y, w, h))
 }
 
+/// Copies UTF-8 text to the X11 CLIPBOARD selection through `xclip`, using the
+/// same private scratch-file lifecycle as [[copy_png]].
+pub fn copy_text(text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tf = try { std.fs_ops.TempFile.create("screengrab-txt-")? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.fs_ops.TempFile.remove(move tf)
+    let wrote = try { std.fs_ops.TempFile.write_all(tf, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let path = std.fs_ops.TempFile.path(tf)
+    let cmd = std.sys.command("xclip")
+    std.sys.arg(mut cmd, "-selection")
+    std.sys.arg(mut cmd, "clipboard")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "UTF8_STRING")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
 /// Copies PNG bytes to the X11 CLIPBOARD selection through `xclip`.
 ///
 /// The bytes go through a private scratch file (`std.fs_ops.TempFile`: mode

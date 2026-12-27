@@ -63,7 +63,7 @@ pub fn annotation_box(a: Annotation) -> FBox {
             let y = f64_min(a.y1, a.y2) - pad
             FBox.new(x, y, (a.x2 - a.x1).abs() + pad * 2.0, (a.y2 - a.y1).abs() + pad * 2.0)
         },
-        .Censor => {
+        .Censor | .Blur => {
             let x = f64_min(a.x1, a.x2)
             let y = f64_min(a.y1, a.y2)
             FBox.new(x, y, (a.x2 - a.x1).abs(), (a.y2 - a.y1).abs())
@@ -208,7 +208,7 @@ pub fn annotation_hit(a: Annotation, x: f64, y: f64, slop: f64) -> bool {
         .Marker => polyline_hit(a, x, y, a.width * 2.0 + slop),
         .Text => annotation_box(a).inflate(slop).contains(x, y),
         .Number => (x - a.x1).hypot(y - a.y1) <= a.width + slop,
-        .Censor => {
+        .Censor | .Blur => {
             let left = f64_min(a.x1, a.x2)
             let right = f64_max(a.x1, a.x2)
             let top = f64_min(a.y1, a.y2)
@@ -249,7 +249,7 @@ pub fn annotation_handles(a: Annotation) -> Vec<ShapeHandle> {
     let out: Vec<ShapeHandle> = []
     let ks: [Handle; 8] = [.TL, .T, .TR, .R, .BR, .B, .BL, .L]
     match a.tool {
-        .Rect | .Censor | .Text => {
+        .Rect | .Censor | .Blur | .Text => {
             let b = annotation_box(a)
             for k in ks {
                 let (hx, hy) = handle_point_f(b, k)
@@ -508,7 +508,7 @@ fn stroke_padding(a: Annotation) -> f64 {
     match a.tool {
         .Rect | .Ellipse => a.width * 0.5 + 1.0,
         .Line | .Arrow => a.width * 0.5 + 2.0,
-        .Censor => 0.0,
+        .Censor | .Blur => 0.0,
         _ => 0.0,
     }
 }

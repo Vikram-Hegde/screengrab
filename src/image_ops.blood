@@ -81,6 +81,27 @@ pub fn Rgba.alpha(c: Rgba, a: u8) -> Rgba {
     Rgba { r: c.r, g: c.g, b: c.b, a }
 }
 
+fn push_color_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte((b.to_u64() >> 4u64) & 0xfu64))
+    out.push_byte(digits.byte(b.to_u64() & 0xfu64))
+}
+
+/// Formats a colour as lowercase `#rrggbb`.
+pub fn hex_color(c: Rgba) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    push_color_hex_byte(mut out, c.r)
+    push_color_hex_byte(mut out, c.g)
+    push_color_hex_byte(mut out, c.b)
+    out.into_str_lossy()
+}
+
+/// Formats a rectangle as `WxH+X+Y` (script-friendly geometry output).
+pub fn geometry_text(r: Rect) -> str {
+    "${r.w}x${r.h}+${r.x}+${r.y}"
+}
+
 /// ScreenGrab capture red (app icon dot, recording accents).
 pub fn color_accent() -> Rgba { Rgba { r: 255, g: 69, b: 58, a: 255 } }
 
@@ -197,6 +218,22 @@ pub fn Bitmap.crop(b: Bitmap, r: Rect) -> Bitmap {
         let dst_at = y * row_bytes
         for i in 0..row_bytes {
             out.px[dst_at + i] = b.px[src_at + i]
+        }
+    }
+    out
+}
+
+/// Nearest-neighbour scaled copy of `b`, used for pinned-window zoom.
+pub fn Bitmap.scaled(b: Bitmap, w: u64, h: u64) -> Bitmap {
+    if w == 0u64 || h == 0u64 || b.w == 0u64 || b.h == 0u64 {
+        return Bitmap.new(w, h)
+    }
+    let out = Bitmap.new(w, h)
+    for y in 0..h {
+        let sy = (y * b.h / h).to_i64()
+        for x in 0..w {
+            let sx = (x * b.w / w).to_i64()
+            out.set_pixel(x.to_i64(), y.to_i64(), b.get_pixel(sx, sy))
         }
     }
     out

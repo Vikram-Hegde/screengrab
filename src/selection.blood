@@ -143,6 +143,41 @@ pub fn resize_selection(origin: Rect, h: Handle, px: i64, py: i64, bounds: Rect)
     }
 }
 
+/// Clamps a pointer along one axis to `(lo, hi)` and returns the mirrored
+/// selection span `(start, length)` around `center`, enforcing
+/// [[MIN_SELECTION]] and staying inside the smaller side's room.
+fn symmetric_span(center: i64, pointer: i64, lo: i64, hi: i64) -> (i64, i64) {
+    let p = if pointer < lo { lo } else if pointer > hi { hi } else { pointer }
+    let room = i64_min(center - lo, hi - center)
+    let min_half = (MIN_SELECTION + 1) / 2
+    let max_half = i64_max(room, min_half)
+    let half = i64_min(i64_max(i64_abs(p - center), min_half), max_half)
+    (center - half, half * 2)
+}
+
+/// Resizes `origin` by dragging handle `h` while keeping the rectangle's center
+/// fixed (the opposite handle mirrors the drag). Exists for Shift+drag on capture-area handles.
+pub fn resize_selection_symmetric(origin: Rect, h: Handle, px: i64, py: i64, bounds: Rect) -> Rect {
+    let cx = origin.x + origin.w / 2
+    let cy = origin.y + origin.h / 2
+    match h {
+        .P1 | .P2 | .None => origin,
+        .L | .R => {
+            let (nx, nw) = symmetric_span(cx, px, bounds.x, bounds.right())
+            Rect { x: nx, y: origin.y, w: nw, h: origin.h }
+        },
+        .T | .B => {
+            let (ny, nh) = symmetric_span(cy, py, bounds.y, bounds.bottom())
+            Rect { x: origin.x, y: ny, w: origin.w, h: nh }
+        },
+        .TL | .TR | .BR | .BL => {
+            let (nx, nw) = symmetric_span(cx, px, bounds.x, bounds.right())
+            let (ny, nh) = symmetric_span(cy, py, bounds.y, bounds.bottom())
+            Rect { x: nx, y: ny, w: nw, h: nh }
+        },
+    }
+}
+
 /// Grows/shrinks the right and bottom edges by (dw, dh) for Alt+Arrow keys:
 /// width/height stay at least [[MIN_SELECTION]] and within `bounds`.
 pub fn resize_edges(r: Rect, dw: i64, dh: i64, bounds: Rect) -> Rect {

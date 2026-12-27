@@ -1,0 +1,143 @@
+/// Pure tests for the separable box-blur helper.
+namespace screengrab
+
+priv fn blur_test_rgb(b: Bitmap) -> Bitmap {
+    let out = Bitmap.new(b.w, b.h)
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let p = b.get_pixel(x.to_i64(), y.to_i64())
+            out.set_pixel(x.to_i64(), y.to_i64(), Rgba { r: p.r, g: p.g, b: p.b, a: 255 })
+        }
+    }
+    out
+}
+
+priv fn blur_test_fill(mut b: Bitmap, c: Rgba) {
+    for y in 0..b.h {
+        for x in 0..b.w {
+            b.set_pixel(x.to_i64(), y.to_i64(), c)
+        }
+    }
+}
+
+priv fn blur_test_patch_equal(a: Bitmap, b: Bitmap) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return false
+    }
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let p = a.get_pixel(x.to_i64(), y.to_i64())
+            let q = b.get_pixel(x.to_i64(), y.to_i64())
+            if p.r != q.r || p.g != q.g || p.b != q.b || p.a != q.a {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "blur empty area returns an empty bitmap" {
+    let src = blur_test_rgb(Bitmap.new(6, 6))
+    let outside = src.blurred_patch(Rect.new(20, 20, 5, 5), 2)
+    assert outside.w == 0u64 && outside.h == 0u64 && outside.px.len() == 0u64
+    let zero = src.blurred_patch(Rect.new(0, 0, 0, 5), 2)
+    assert zero.w == 0u64 && zero.h == 0u64
+    let neg = src.blurred_patch(Rect.new(-10, -10, 5, 5), 2)
+    assert neg.w == 0u64 && neg.h == 0u64
+}
+
+test "blur radius zero and negative return an exact crop" {
+    let src = Bitmap.new(6, 5)
+    for y in 0..5u64 {
+        for x in 0..6u64 {
+            src.set_pixel(
+                x.to_i64(),
+                y.to_i64(),
+                Rgba { r: (x * 17u64).to_u8(), g: (y * 23u64).to_u8(), b: (x + y).to_u8(), a: (200u64 + x).to_u8() },
+            )
+        }
+    }
+    let area = Rect.new(-1, 1, 5, 3)
+    let expected = src.crop(area)
+    assert expected.w == 4u64 && expected.h == 3u64
+    let zero = src.blurred_patch(area, 0)
+    assert blur_test_patch_equal(zero, expected)
+    let negative = src.blurred_patch(area, -3)
+    assert blur_test_patch_equal(negative, expected)
+    let invalid = src.blurred_patch(area, -1)
+    assert blur_test_patch_equal(invalid, expected)
+}
+
+test "blur leaves a uniform image unchanged including edges" {
+    let src = Bitmap.new(5, 4)
+    let c = Rgba { r: 200, g: 100, b: 50, a: 180 }
+    blur_test_fill(mut src, c)
+    let out = src.blurred_patch(Rect.new(0, 0, 5, 4), 2)
+    assert out.w == 5u64 && out.h == 4u64
+    for y in 0..4u64 {
+        for x in 0..5u64 {
+            let p = out.get_pixel(x.to_i64(), y.to_i64())
+            assert p.r == 200u8 && p.g == 100u8 && p.b == 50u8 && p.a == 180u8
+        }
+    }
+    // Border pixels specifically keep the full value (no dark edge falloff).
+    let corner = out.get_pixel(0, 0)
+    assert corner.r == 200u8 && corner.a == 180u8
+    let edge = out.get_pixel(2, 3)
+    assert edge.g == 100u8 && edge.b == 50u8
+}
+
+test "blur spreads a single bright pixel into its neighbours" {
+    let src = Bitmap.new(5, 5)
+    blur_test_fill(mut src, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    src.set_pixel(2, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = src.blurred_patch(Rect.new(0, 0, 5, 5), 1)
+    // 255/3 = 85 after the horizontal pass, 85/3 = 28 after the vertical.
+    assert out.get_pixel(2, 2).r == 28u8
+    assert out.get_pixel(1, 1).r == 28u8
+    assert out.get_pixel(3, 1).r == 28u8
+    assert out.get_pixel(1, 3).r == 28u8
+    assert out.get_pixel(3, 3).r == 28u8
+    // Pixels outside the 3x3 neighbourhood stay black and opaque.
+    assert out.get_pixel(0, 2).r == 0u8
+    assert out.get_pixel(4, 2).r == 0u8
+    assert out.get_pixel(2, 0).r == 0u8
+    assert out.get_pixel(2, 4).r == 0u8
+    assert out.get_pixel(0, 0).a == 255u8
+}
+
+test "blur edge clamp keeps borders bright instead of darkening" {
+    // A white field with the left edge bright and the rest white: sampling
+    // outside the bitmap clamps to the edge pixel rather than transparent black.
+    let src = Bitmap.new(4, 3)
+    blur_test_fill(mut src, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = src.blurred_patch(Rect.new(0, 0, 4, 3), 1)
+    for y in 0..3u64 {
+        for x in 0..4u64 {
+            let p = out.get_pixel(x.to_i64(), y.to_i64())
+            assert p.r == 255u8 && p.g == 255u8 && p.b == 255u8 && p.a == 255u8
+        }
+    }
+    // With a vertical split, edge rows still average only real pixels.
+    let split = Bitmap.new(3, 3)
+    blur_test_fill(mut split, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    for y in 0..3u64 {
+        split.set_pixel(0, y.to_i64(), Rgba { r: 200, g: 200, b: 200, a: 255 })
+    }
+    let blurred = split.blurred_patch(Rect.new(0, 0, 3, 3), 1)
+    // Left column horizontal window is [200,200,100] -> 167 on every row,
+    // and vertical clamping preserves that value at top and bottom.
+    assert blurred.get_pixel(0, 0).r == 167u8
+    assert blurred.get_pixel(0, 1).r == 167u8
+    assert blurred.get_pixel(0, 2).r == 167u8
+}
+
+test "blur clamped area crop has the right dimensions" {
+    let src = blur_test_rgb(Bitmap.new(10, 8))
+    let right = src.blurred_patch(Rect.new(8, 6, 5, 5), 1)
+    assert right.w == 2u64 && right.h == 2u64
+    let left = src.blurred_patch(Rect.new(-3, -2, 5, 5), 1)
+    assert left.w == 2u64 && left.h == 3u64
+    let full = src.blurred_patch(Rect.new(-5, -5, 50, 50), 1)
+    assert full.w == 10u64 && full.h == 8u64
+}

@@ -57,8 +57,38 @@ fn display_failed() -> u8 needs { std.sys.Stdio } {
 // history
 // ---------------------------------------------------------------------------
 
-fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, X11, Cr, std.Unsafe } {
     let lines = history_lines(opts.history_n)
+    if opts.history_pick {
+        if lines.len() == 0 {
+            out("No captures saved yet.\n")
+            return 0u8
+        }
+        let paths: Vec<str> = []
+        let limit = if lines.len() > 12u64 { 12u64 } else { lines.len() }
+        for i in 0..limit {
+            let line = lines[lines.len() - 1u64 - i]
+            let parts = line.split("\t")
+            if parts.len() >= 3 {
+                let p = parts[2]
+                if std.sys.Fs.exists(p) ?? false {
+                    paths.push(p.clone())
+                }
+            }
+        }
+        if paths.len() == 0 {
+            out("No capture files found on disk.\n")
+            return 0u8
+        }
+        let .Some(screen) = open_screen() else { return display_failed() }
+        let chosen = pick_history(screen, paths)
+        let rc = match chosen {
+            .Some(i) => pin_file(screen, paths[i].clone()),
+            .None => 0u8,
+        }
+        close_screen(screen)
+        return rc
+    }
     if lines.len() == 0 {
         out("No captures saved yet.\n")
         return 0u8
@@ -73,7 +103,29 @@ fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
 // pin
 // ---------------------------------------------------------------------------
 
-fn cmd_pin(opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn pin_file(screen: Screen, path: str) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            err("screengrab: cannot read $path")
+            return 1u8
+        },
+    }
+    let img = try { Bitmap.decode(bytes)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            err("screengrab: $path is not an image ScreenGrab can decode")
+            return 1u8
+        },
+    }
+    // Centre the pin on the monitor under the pointer (not across a monitor seam).
+    let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
+    let (ptr_x, ptr_y) = pointer_xy(screen.d, screen.root)
+    let ui = monitor_at(mons, ptr_x, ptr_y)
+    let x = i64_max(ui.x + (ui.w - img.w.to_i64()) / 2, ui.x + 16)
+    let y = i64_max(ui.y + (ui.h - img.h.to_i64()) / 2, ui.y + 16)
+    run_one_pin(screen, move PinItem { image: img, x: x.to_i32(), y: y.to_i32(), path: path.clone() })
+}
+
+fn cmd_pin(opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(screen) = open_screen() else { return display_failed() }
     let path = if opts.file.len() > 0 {
         opts.file.clone()
@@ -87,27 +139,7 @@ fn cmd_pin(opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.
             },
         }
     }
-    let bytes = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { .. } => {
-            err("screengrab: cannot read $path")
-            close_screen(screen)
-            return 1u8
-        },
-    }
-    let img = try { Bitmap.decode(bytes)? } catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
-            err("screengrab: $path is not an image ScreenGrab can decode")
-            close_screen(screen)
-            return 1u8
-        },
-    }
-    // Centre the pin on the monitor under the pointer (not across a monitor seam).
-    let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
-    let (ptr_x, ptr_y) = pointer_xy(screen.d, screen.root)
-    let ui = monitor_at(mons, ptr_x, ptr_y)
-    let x = i64_max(ui.x + (ui.w - img.w.to_i64()) / 2, ui.x + 16)
-    let y = i64_max(ui.y + (ui.h - img.h.to_i64()) / 2, ui.y + 16)
-    let rc = run_one_pin(screen, move PinItem { image: img, x: x.to_i32(), y: y.to_i32() })
+    let rc = pin_file(screen, path)
     close_screen(screen)
     rc
 }
@@ -219,7 +251,11 @@ fn capture_flow(screen: Screen, full: Rect, opts: Options) -> u8 needs { X11, Cr
 
 fn finish_capture(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if opts.no_edit {
-        return direct_output(screen, move shot, area, opts)
+        let rc = direct_output(screen, move shot, area, opts)
+        if rc == 0u8 && opts.print_geometry {
+            note(opts.stdout_png, "${geometry_text(area)}\n")
+        }
+        return rc
     }
     let cfg = OutputConfig {
         save_path: opts.save.clone(),
@@ -228,23 +264,26 @@ fn finish_capture(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) 
     }
     match run_editor(screen, move shot, area, move cfg) {
         EditorResult.Cancelled => 0u8,
-        EditorResult.Copied { w, h } => {
+        EditorResult.Copied { w, h, x, y } => {
             out("Copied to clipboard (${w} × ${h})\n")
             if !opts.no_notify {
                 notify_or_toast(screen, .Some(area), true, "Copied to clipboard", "${w} × ${h} px")
             }
+            if opts.print_geometry { out("${w}x${h}+${x}+${y}\n") }
             0u8
         },
-        EditorResult.Saved { path, w, h } => {
-            let _ = w
-            let _ = h
+        EditorResult.Saved { path, w, h, x, y } => {
             out("Saved $path\n")
             if !opts.no_notify {
                 notify_or_toast(screen, .Some(area), true, "Screenshot saved", path)
             }
+            if opts.print_geometry { out("${w}x${h}+${x}+${y}\n") }
             0u8
         },
-        EditorResult.Pinned { image, x, y } => run_one_pin(screen, move PinItem { image, x, y }),
+        EditorResult.Pinned { image, x, y } => {
+            if opts.print_geometry { out("${image.w}x${image.h}+${x}+${y}\n") }
+            run_one_pin(screen, move PinItem { image, x, y, path: "" })
+        },
     }
 }
 
@@ -306,7 +345,7 @@ fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -
         }
     }
     if do_pin {
-        let pin_rc = run_one_pin(screen, move PinItem { image: base.duplicate(), x: area.x.to_i32(), y: area.y.to_i32() })
+        let pin_rc = run_one_pin(screen, move PinItem { image: base.duplicate(), x: area.x.to_i32(), y: area.y.to_i32(), path: saved_path.clone() })
         if pin_rc != 0u8 { rc = pin_rc }
     }
     rc

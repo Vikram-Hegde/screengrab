@@ -45,7 +45,7 @@ pub fn EditorButton.same(a: EditorButton, b: EditorButton) -> bool {
     }
 }
 
-pub const TOOLBAR_W: f64 = 766.0;
+pub const TOOLBAR_W: f64 = 810.0;
 pub const TOOLBAR_H: f64 = 88.0;
 
 // Local toolbar geometry (design units, scaled to fit narrow monitors). Both
@@ -58,13 +58,13 @@ const TOOL_STEP: f64 = 40.0;
 const TOOL_BTN_W: f64 = 36.0;
 const TOOL_BTN_H: f64 = 36.0;
 const NAV_BTN_W: f64 = 36.0;
-const UNDO_X: f64 = 423.0;
-const REDO_X: f64 = 463.0;
-const COPY_X: f64 = 519.0;
+const UNDO_X: f64 = 467.0;
+const REDO_X: f64 = 507.0;
+const COPY_X: f64 = 563.0;
 const COPY_W: f64 = 78.0;
-const SAVE_X: f64 = 603.0;
+const SAVE_X: f64 = 647.0;
 const SAVE_W: f64 = 78.0;
-const PIN_X: f64 = 687.0;
+const PIN_X: f64 = 731.0;
 const PIN_W: f64 = 68.0;
 const ACTION_H: f64 = 36.0;
 const ROW2_Y: f64 = 53.0;
@@ -82,8 +82,8 @@ const SIZE_W: f64 = 32.0;
 const SIZE_H: f64 = 28.0;
 const SIZE_WELL_X: f64 = 250.0;
 const SIZE_WELL_W: f64 = 116.0;
-const SEP1_X: f64 = 416.5;
-const SEP2_X: f64 = 511.5;
+const SEP1_X: f64 = 460.5;
+const SEP2_X: f64 = 555.5;
 const SEP_TOP: f64 = 19.0;
 const SEP_BOTTOM: f64 = 43.0;
 /// Hit slop for capture-area handles: the drawn handle square is 8x8.
@@ -160,6 +160,39 @@ priv enum EditDrag {
     ResizeArea
 }
 
+/// What the pointer or keyboard is currently doing on the canvas. Only one
+/// interaction can be live at a time: drawing a draft, typing text, or dragging
+/// an annotation / capture area with the Select tool.
+@derive(Copy, Eq)
+priv enum CanvasState {
+    Idle
+    Drafting
+    Typing
+    Picking
+    Selecting(EditDrag)
+}
+
+/// Independent modifiers captured with a pointer event for dragging.
+@derive(Copy, Eq)
+priv struct DragMods {
+    snap: bool = true
+    symmetric: bool = false
+}
+
+/// Modal shortcut/help panel overlay.
+@derive(Copy, Eq)
+priv enum HelpState {
+    Hidden
+    Shown
+}
+
+/// Consecutive arrow-key nudges coalesce into one undo entry while Active.
+@derive(Copy, Eq)
+priv enum NudgeState {
+    Idle
+    Active
+}
+
 /// Undo/redo entry: the capture area and annotations at a point in time.
 priv struct Snapshot {
     area: Rect
@@ -177,12 +210,12 @@ pub struct Editor {
     annotations: Vec<Annotation>
     undo: Vec<Snapshot>
     redo: Vec<Snapshot>
-    has_draft: bool
+    canvas: CanvasState
     draft: Annotation
     tool: Tool
     color_idx: u64
+    custom_color: Option<Rgba>
     size_idx: u64
-    text_active: bool
     text_buf: str
     text_x: f64
     text_y: f64
@@ -194,9 +227,8 @@ pub struct Editor {
     toast: Option<str>
     toast_until: i64
     cursor_shape: u32
-    show_help: bool
+    help: HelpState
     sel_idx: Option<u64>
-    edit_drag: EditDrag
     edit_origin: Annotation
     edit_box: FBox
     edit_handle: Handle
@@ -210,16 +242,44 @@ pub struct Editor {
     area_origin: Rect
     hover_area_handle: Handle
     hover_area_inside: bool
-    nudge_active: bool
+    nudge: NudgeState
     censor_cache: Vec<CensorPatch>
+    screen_lines: Vec<SnapLine>
+    guides: SnapGuides
     config: OutputConfig
 }
 
 pub enum EditorResult {
     Cancelled
-    Copied { w: u64, h: u64 }
-    Saved { path: str, w: u64, h: u64 }
+    Copied { w: u64, h: u64, x: i64, y: i64 }
+    Saved { path: str, w: u64, h: u64, x: i64, y: i64 }
     Pinned { image: Bitmap, x: i32, y: i32 }
+}
+
+fn active_drag(e: Editor) -> EditDrag {
+    match e.canvas {
+        .Selecting(d) => d,
+        _ => .None,
+    }
+}
+
+fn is_drafting(e: Editor) -> bool {
+    e.canvas is .Drafting
+}
+
+fn is_typing(e: Editor) -> bool {
+    e.canvas is .Typing
+}
+
+fn is_picking(e: Editor) -> bool {
+    e.canvas is .Picking
+}
+
+fn active_color(e: Editor) -> Rgba {
+    match e.custom_color {
+        .Some(c) => c,
+        .None => palette_color(e.color_idx),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,19 +293,20 @@ fn take_snapshot(e: Editor) -> Snapshot {
 fn push_undo(mut e: Editor) {
     e.undo.push(take_snapshot(e))
     e.redo.clear()
-    e.nudge_active = false
+    e.nudge = .Idle
 }
 
 fn clear_edit_selection(mut e: Editor) {
     e.sel_idx = .None
-    e.edit_drag = EditDrag.None
+    if e.canvas is .Selecting(_) { e.canvas = .Idle }
     e.edit_handle = Handle.None
     e.edit_changed = false
     e.hover_edit_handle = Handle.None
     e.hover_edit_inside = false
     e.hover_area_handle = Handle.None
     e.hover_area_inside = false
-    e.nudge_active = false
+    e.nudge = .Idle
+    e.guides = SnapGuides.none()
 }
 
 fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
@@ -255,8 +316,7 @@ fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
     e.annotations = snap.annotations
     let tb = monitor_for_area(e.monitors, snap.area, e.screen_w.to_i64(), e.screen_h.to_i64())
     e.toolbar = build_toolbar(snap.area, tb)
-    e.has_draft = false
-    e.text_active = false
+    e.canvas = .Idle
     e.text_buf = ""
     clear_edit_selection(mut e)
 }
@@ -264,7 +324,7 @@ fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
 fn undo(mut e: Editor) {
     // Never undo underneath an in-progress text draft: apply_snapshot clears
     // it and the typed text would vanish silently.
-    if e.text_active || e.undo.is_empty() { return }
+    if is_typing(e) || e.undo.is_empty() { return }
     let prev = try { e.undo.pop()? } catch { std.NotFound { .. } => return }
     let cur = take_snapshot(e)
     e.redo.push(cur)
@@ -272,7 +332,7 @@ fn undo(mut e: Editor) {
 }
 
 fn redo(mut e: Editor) {
-    if e.text_active || e.redo.is_empty() { return }
+    if is_typing(e) || e.redo.is_empty() { return }
     let next = try { e.redo.pop()? } catch { std.NotFound { .. } => return }
     let cur = take_snapshot(e)
     e.undo.push(cur)
@@ -281,6 +341,66 @@ fn redo(mut e: Editor) {
 
 fn full_screen_box(e: Editor) -> Rect {
     Rect.new(0, 0, e.screen_w.to_i64(), e.screen_h.to_i64())
+}
+
+/// Region edges/midlines plus every other annotation's box edges/centers,
+/// in region-local coordinates.
+fn annotation_snap_lines(e: Editor, exclude: Option<u64>) -> Vec<SnapLine> {
+    let lines: Vec<SnapLine> = []
+    append_rect_lines(mut lines, Rect.new(0, 0, e.area.w, e.area.h), .Region)
+    for i in 0..e.annotations.len() {
+        let skip = match exclude {
+            .Some(x) => x == i,
+            .None => false,
+        }
+        if !skip {
+            append_fbox_lines(mut lines, annotation_box(e.annotations[i]), .Annotation)
+        }
+    }
+    lines
+}
+
+fn handle_uses_x(h: Handle) -> bool {
+    match h {
+        .TL | .TR | .R | .BR | .BL | .L => true,
+        _ => false,
+    }
+}
+
+fn handle_uses_y(h: Handle) -> bool {
+    match h {
+        .TL | .T | .TR | .BR | .B | .BL => true,
+        _ => false,
+    }
+}
+
+fn handle_moves_left(h: Handle) -> bool {
+    match h {
+        .TL | .BL | .L => true,
+        _ => false,
+    }
+}
+
+fn handle_moves_top(h: Handle) -> bool {
+    match h {
+        .TL | .T | .TR => true,
+        _ => false,
+    }
+}
+
+fn rect_to_fbox(r: Rect) -> FBox {
+    FBox.new(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+}
+
+fn draw_snap_guides(mut c: Canvas, guides: SnapGuides, wf: f64, hf: f64) needs { Cr } {
+    match guides.x {
+        .Some(g) => c.guide_line(g.pos, 0.0, g.pos, hf),
+        .None => {},
+    }
+    match guides.y {
+        .Some(g) => c.guide_line(0.0, g.pos, wf, g.pos),
+        .None => {},
+    }
 }
 
 /// Changes the captured area inside the editor. Annotations keep their pixels:
@@ -318,6 +438,7 @@ fn tool_tip(t: Tool) -> str {
         .Text => "Click, type, Enter commits"
         .Number => "Click to place next number"
         .Censor => "Drag to pixelate private info"
+        .Blur => "Drag to blur private info"
     }
 }
 
@@ -370,15 +491,56 @@ fn palette_color(idx: u64) -> Rgba {
     p[if idx > 7u64 { 7u64 } else { idx }]
 }
 
+/// Colour of the frozen capture under root coordinates `(x, y)`.
+fn pick_color_at(e: Editor, x: i64, y: i64) -> Rgba {
+    if e.area.contains(x, y) {
+        return e.base.get_pixel(x - e.area.x, y - e.area.y)
+    }
+    e.shot.get_pixel(x, y)
+}
+
+fn toggle_picker(mut e: Editor) {
+    if is_picking(e) {
+        e.canvas = .Idle
+    } else if is_drafting(e) {
+        return
+    } else {
+        if is_typing(e) { commit_text(mut e) }
+        e.canvas = .Picking
+    }
+    e.guides = SnapGuides.none()
+}
+
+/// Moves the active size preset by `delta` steps (mouse wheel / shortcuts).
+fn step_size(mut e: Editor, delta: i64) {
+    let cur = e.size_idx.to_i64()
+    let next = i64_min(i64_max(cur + delta, 0), 2)
+    if next != cur {
+        apply_size(mut e, next.to_u64())
+    }
+}
+
+fn pick_color_click(mut e: Editor, x: i64, y: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let col = pick_color_at(e, x, y)
+    let hex = hex_color(col)
+    apply_picked_color(mut e, col)
+    if copy_text(hex) {
+        toast(mut e, "Copied ${hex}")
+    } else {
+        toast(mut e, "Picked ${hex} (clipboard failed)")
+    }
+    e.canvas = .Idle
+}
+
 fn set_tool(mut e: Editor, t: Tool) {
-    if e.text_active { commit_text(mut e) }
+    if is_typing(e) { commit_text(mut e) }
     clear_edit_selection(mut e)
     e.tool = t
-    e.has_draft = false
+    e.canvas = .Idle
 }
 
 fn cycle_tool(mut e: Editor, back: bool) {
-    if e.text_active { commit_text(mut e) }
+    if is_typing(e) { commit_text(mut e) }
     let tools = all_tools()
     let n = tools.len()
     let idx: u64 = 0
@@ -392,11 +554,11 @@ fn cycle_tool(mut e: Editor, back: bool) {
 }
 
 fn commit_text(mut e: Editor) {
-    if !e.text_active { return }
-    e.text_active = false
+    if !is_typing(e) { return }
+    e.canvas = .Idle
     if e.text_buf.len() > 0 {
         push_undo(mut e)
-        let a = Annotation.make(.Text, palette_color(e.color_idx), text_size(e.size_idx))
+        let a = Annotation.make(.Text, active_color(e), text_size(e.size_idx))
         a.x1 = e.text_x
         a.y1 = e.text_y
         a.text = e.text_buf.clone()
@@ -427,15 +589,17 @@ fn in_region(e: Editor, x: i64, y: i64) -> bool {
 }
 
 fn desired_cursor(e: Editor) -> u32 {
-    if e.show_help { return XC_LEFT_PTR }
+    if e.help is .Shown { return XC_LEFT_PTR }
     if e.hover is .Some(_) || in_panel(e, e.mouse_x, e.mouse_y) {
         return XC_LEFT_PTR
     }
+    if is_picking(e) { return XC_CROSSHAIR }
     if e.tool is .Select {
-        if e.edit_drag is .Move || e.edit_drag is .MoveArea {
+        let drag = active_drag(e)
+        if drag is .Move || drag is .MoveArea {
             return XC_FLEUR
         }
-        if e.edit_drag is .Resize || e.edit_drag is .ResizeArea || e.edit_drag is .Endpoint || e.edit_drag is .Radius {
+        if drag is .Resize || drag is .ResizeArea || drag is .Endpoint || drag is .Radius {
             return handle_cursor(e.edit_handle)
         }
         if e.hover_edit_handle != .None {
@@ -450,7 +614,7 @@ fn desired_cursor(e: Editor) -> u32 {
         return XC_LEFT_PTR
     }
     if in_region(e, e.mouse_x, e.mouse_y) {
-        if e.tool is .Text || e.text_active {
+        if e.tool is .Text || is_typing(e) {
             return XC_XTERM
         }
         return XC_CROSSHAIR
@@ -458,19 +622,20 @@ fn desired_cursor(e: Editor) -> u32 {
     XC_LEFT_PTR
 }
 
-fn press_canvas(mut e: Editor, x: i64, y: i64) {
+fn press_canvas(mut e: Editor, x: i64, y: i64, snap_enabled: bool) {
+    e.guides = SnapGuides.none()
     if e.tool is .Select {
         press_select(mut e, x, y)
         return
     }
-    if e.text_active {
+    if is_typing(e) {
         commit_text(mut e)
     }
     if !in_region(e, x, y) { return }
     let fx = (x - e.area.x).to_f64()
     let fy = (y - e.area.y).to_f64()
     if e.tool is .Text {
-        e.text_active = true
+        e.canvas = .Typing
         e.text_buf = ""
         e.text_x = fx
         e.text_y = fy
@@ -478,24 +643,37 @@ fn press_canvas(mut e: Editor, x: i64, y: i64) {
     }
     if e.tool is .Number {
         push_undo(mut e)
-        let a = Annotation.make(.Number, palette_color(e.color_idx), number_radius(e.size_idx))
+        let a = Annotation.make(.Number, active_color(e), number_radius(e.size_idx))
         a.x1 = fx
         a.y1 = fy
         a.number = max_number(e.annotations) + 1u32
         e.annotations.push(a)
         return
     }
-    let a = Annotation.make(e.tool, palette_color(e.color_idx), stroke_size(e.size_idx))
-    a.x1 = fx
-    a.y1 = fy
-    a.x2 = fx
-    a.y2 = fy
+    let snap_this = match e.tool {
+        .Line | .Arrow | .Rect | .Ellipse | .Censor | .Blur => true,
+        _ => false,
+    }
+    let sx = fx
+    let sy = fy
+    if snap_this && snap_enabled {
+        let lines = annotation_snap_lines(e, .None)
+        let hit = snap_point(fx, fy, lines, SNAP_THRESHOLD, true)
+        sx = hit.x
+        sy = hit.y
+        e.guides = hit.guides.shifted(e.area.x.to_f64(), e.area.y.to_f64())
+    }
+    let a = Annotation.make(e.tool, active_color(e), stroke_size(e.size_idx))
+    a.x1 = sx
+    a.y1 = sy
+    a.x2 = sx
+    a.y2 = sy
     match e.tool {
         .Pencil | .Marker => a.points.push(Point { x: fx, y: fy }),
         _ => {}
     }
     e.draft = a
-    e.has_draft = true
+    e.canvas = .Drafting
 }
 
 fn local_coords(e: Editor, x: i64, y: i64) -> (f64, f64) {
@@ -533,7 +711,8 @@ fn update_select_hover(mut e: Editor, x: i64, y: i64) {
 }
 
 fn press_select(mut e: Editor, x: i64, y: i64) {
-    e.has_draft = false
+    e.canvas = .Idle
+    e.guides = SnapGuides.none()
     let (lx, ly) = local_coords(e, x, y)
     // 1. Handles of the currently selected annotation.
     match e.sel_idx {
@@ -550,10 +729,10 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
                 e.edit_off_y = 0.0
                 e.edit_changed = false
                 match a.tool {
-                    .Number => e.edit_drag = EditDrag.Radius,
-                    .Line | .Arrow => e.edit_drag = EditDrag.Endpoint,
+                    .Number => e.canvas = .Selecting(.Radius),
+                    .Line | .Arrow => e.canvas = .Selecting(.Endpoint),
                     _ => {
-                        e.edit_drag = EditDrag.Resize
+                        e.canvas = .Selecting(.Resize)
                         let (nx, ny) = shape_handle_point(a, h)
                         e.edit_off_x = lx - nx
                         e.edit_off_y = ly - ny
@@ -578,7 +757,7 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
         e.edit_off_x = 0.0
         e.edit_off_y = 0.0
         e.edit_changed = false
-        e.edit_drag = EditDrag.ResizeArea
+        e.canvas = .Selecting(.ResizeArea)
         e.hover_area_handle = rh
         e.hover_area_inside = true
         return
@@ -594,7 +773,7 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
             e.edit_press_x = lx
             e.edit_press_y = ly
             e.edit_changed = false
-            e.edit_drag = EditDrag.Move
+            e.canvas = .Selecting(.Move)
             e.hover_edit_handle = Handle.None
             e.hover_edit_inside = true
             e.hover_area_handle = .None
@@ -608,42 +787,73 @@ fn press_select(mut e: Editor, x: i64, y: i64) {
                 e.edit_press_x = x.to_f64()
                 e.edit_press_y = y.to_f64()
                 e.edit_changed = false
-                e.edit_drag = EditDrag.MoveArea
+                e.canvas = .Selecting(.MoveArea)
                 e.hover_area_inside = true
             }
         },
     }
 }
 
-/// Applies an active Select-tool drag. Returns true only when the area or an
-/// annotation actually changed, so callers can skip a redraw otherwise.
-fn motion_select(mut e: Editor, x: i64, y: i64) -> bool {
+/// Applies an active Select-tool drag. Returns true only when the area, an
+/// annotation, or the active snap guides changed.
+fn motion_select(mut e: Editor, x: i64, y: i64, mods: DragMods) -> bool {
     let full = full_screen_box(e)
-    if e.edit_drag is .MoveArea {
+    let old_guides = e.guides
+    let drag = active_drag(e)
+    if drag is .MoveArea {
         let dx = x - e.edit_press_x.to_i64()
         let dy = y - e.edit_press_y.to_i64()
-        let na = move_selection(e.area_origin, dx, dy, full)
-        if na.x != e.area.x || na.y != e.area.y {
+        let sm = snap_translate(rect_to_fbox(e.area_origin), dx.to_f64(), dy.to_f64(), e.screen_lines, SNAP_THRESHOLD, mods.snap)
+        let na = move_selection(e.area_origin, sm.dx.round().to_i64(), sm.dy.round().to_i64(), full)
+        e.guides = sm.guides.matching_box(rect_to_fbox(na))
+        let changed = na.x != e.area.x || na.y != e.area.y
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
+        if changed {
             if !e.edit_changed {
                 push_undo(mut e)
                 e.edit_changed = true
             }
             apply_area(mut e, na)
-            return true
         }
-        return false
+        return changed || guides_changed
     }
-    if e.edit_drag is .ResizeArea {
-        let na = resize_selection(e.area_origin, e.edit_handle, x, y, full)
-        if na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h {
+    if drag is .ResizeArea {
+        let px = x.to_f64()
+        let py = y.to_f64()
+        let sx = px
+        let sy = py
+        let gx: Option<SnapLine> = .None
+        let gy: Option<SnapLine> = .None
+        if mods.snap {
+            let hx = snap_axis(px, e.screen_lines, .X, SNAP_THRESHOLD)
+            let hy = snap_axis(py, e.screen_lines, .Y, SNAP_THRESHOLD)
+            if handle_uses_x(e.edit_handle) {
+                sx = hx.value
+                gx = hx.line
+            }
+            if handle_uses_y(e.edit_handle) {
+                sy = hy.value
+                gy = hy.line
+            }
+        }
+        let px_i = sx.round().to_i64()
+        let py_i = sy.round().to_i64()
+        let na = if mods.symmetric {
+            resize_selection_symmetric(e.area_origin, e.edit_handle, px_i, py_i, full)
+        } else {
+            resize_selection(e.area_origin, e.edit_handle, px_i, py_i, full)
+        }
+        e.guides = SnapGuides { x: gx, y: gy }.matching_box(rect_to_fbox(na))
+        let changed = na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
+        if changed {
             if !e.edit_changed {
                 push_undo(mut e)
                 e.edit_changed = true
             }
             apply_area(mut e, na)
-            return true
         }
-        return false
+        return changed || guides_changed
     }
     let idx = match e.sel_idx {
         .Some(i) if i < e.annotations.len() => i,
@@ -651,46 +861,109 @@ fn motion_select(mut e: Editor, x: i64, y: i64) -> bool {
     }
     let (lx, ly) = local_coords(e, x, y)
     let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
-    if e.edit_drag is .Move {
-        let (dx, dy) = clamp_move(e.edit_box, lx - e.edit_press_x, ly - e.edit_press_y, bounds)
+    if drag is .Move {
+        let (cdx, cdy) = clamp_move(e.edit_box, lx - e.edit_press_x, ly - e.edit_press_y, bounds)
+        let dx = cdx
+        let dy = cdy
+        if mods.snap {
+            let lines = annotation_snap_lines(e, .Some(idx))
+            let sm = snap_translate(e.edit_box, cdx, cdy, lines, SNAP_THRESHOLD, true)
+            let (cx, cy) = clamp_move(e.edit_box, sm.dx, sm.dy, bounds)
+            dx = cx
+            dy = cy
+            let moved = FBox.new(e.edit_box.x + dx, e.edit_box.y + dy, e.edit_box.w, e.edit_box.h)
+            e.guides = sm.guides.matching_box(moved).shifted(e.area.x.to_f64(), e.area.y.to_f64())
+        } else {
+            e.guides = SnapGuides.none()
+        }
         let na = moved_annotation(e.edit_origin, dx, dy)
         let cur = e.annotations[idx]
         let changed = (na.x1 - cur.x1).abs() > 0.001 || (na.y1 - cur.y1).abs() > 0.001
             || (na.x2 - cur.x2).abs() > 0.001 || (na.y2 - cur.y2).abs() > 0.001
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
         if changed {
             if !e.edit_changed {
                 push_undo(mut e)
                 e.edit_changed = true
             }
             e.annotations[idx] = na
-            return true
         }
-        return false
-    } else if e.edit_drag is .Resize {
+        return changed || guides_changed
+    } else if drag is .Resize {
         let px = lx - e.edit_off_x
         let py = ly - e.edit_off_y
-        let (tx, ty) = shape_resize_target(e.edit_origin, e.edit_handle, px, py)
+        let (tx0, ty0) = shape_resize_target(e.edit_origin, e.edit_handle, px, py)
+        let tx = tx0
+        let ty = ty0
+        let gx: Option<SnapLine> = .None
+        let gy: Option<SnapLine> = .None
+        if mods.snap {
+            let lines = annotation_snap_lines(e, .Some(idx))
+            if handle_uses_x(e.edit_handle) {
+                let hx = snap_axis(tx, lines, .X, SNAP_THRESHOLD)
+                tx = hx.value
+                gx = hx.line
+            }
+            if handle_uses_y(e.edit_handle) {
+                let hy = snap_axis(ty, lines, .Y, SNAP_THRESHOLD)
+                ty = hy.value
+                gy = hy.line
+            }
+        }
         let nb = resize_box_f(e.edit_box, e.edit_handle, tx, ty, bounds)
         let na = resized_annotation(e.edit_origin, e.edit_box, nb, e.edit_handle)
+        let fx_line = gx
+        let fy_line = gy
+        match gx {
+            .Some(l) => {
+                let edge = if handle_moves_left(e.edit_handle) { nb.x } else { nb.x + nb.w }
+                if (l.pos - edge).abs() >= 0.01 { fx_line = .None }
+            },
+            .None => {},
+        }
+        match gy {
+            .Some(l) => {
+                let edge = if handle_moves_top(e.edit_handle) { nb.y } else { nb.y + nb.h }
+                if (l.pos - edge).abs() >= 0.01 { fy_line = .None }
+            },
+            .None => {},
+        }
+        e.guides = SnapGuides { x: fx_line, y: fy_line }.shifted(e.area.x.to_f64(), e.area.y.to_f64())
         let cur = e.annotations[idx]
         let cur_box = annotation_box(cur)
         let new_box = annotation_box(na)
         let changed = (new_box.x - cur_box.x).abs() > 0.001 || (new_box.y - cur_box.y).abs() > 0.001
             || (new_box.w - cur_box.w).abs() > 0.001 || (new_box.h - cur_box.h).abs() > 0.001
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
         if changed {
             if !e.edit_changed {
                 push_undo(mut e)
                 e.edit_changed = true
             }
             e.annotations[idx] = na
-            return true
         }
-        return false
-    } else if e.edit_drag is .Endpoint {
-        let na = moved_endpoint(e.edit_origin, e.edit_handle, lx, ly, bounds)
+        return changed || guides_changed
+    } else if drag is .Endpoint {
+        let ex = lx
+        let ey = ly
+        let gx: Option<SnapLine> = .None
+        let gy: Option<SnapLine> = .None
+        if mods.snap {
+            let lines = annotation_snap_lines(e, .Some(idx))
+            let hit = snap_point(lx, ly, lines, SNAP_THRESHOLD, true)
+            ex = hit.x
+            ey = hit.y
+            gx = hit.guides.x
+            gy = hit.guides.y
+        }
+        let na = moved_endpoint(e.edit_origin, e.edit_handle, ex, ey, bounds)
+        let epx = if e.edit_handle is .P1 { na.x1 } else { na.x2 }
+        let epy = if e.edit_handle is .P1 { na.y1 } else { na.y2 }
+        e.guides = SnapGuides { x: gx, y: gy }.matching_point(epx, epy).shifted(e.area.x.to_f64(), e.area.y.to_f64())
         let cur = e.annotations[idx]
         let changed = (na.x1 - cur.x1).abs() > 0.001 || (na.y1 - cur.y1).abs() > 0.001
             || (na.x2 - cur.x2).abs() > 0.001 || (na.y2 - cur.y2).abs() > 0.001
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
         if changed {
             if !e.edit_changed {
                 push_undo(mut e)
@@ -698,11 +971,13 @@ fn motion_select(mut e: Editor, x: i64, y: i64) -> bool {
             }
             e.annotations[idx] = na
         }
-        return changed
-    } else if e.edit_drag is .Radius {
+        return changed || guides_changed
+    } else if drag is .Radius {
+        e.guides = SnapGuides.none()
         let na = resized_number(e.edit_origin, lx, ly, bounds)
         let cur = e.annotations[idx]
         let changed = (na.width - cur.width).abs() > 0.001
+        let guides_changed = !SnapGuides.same(old_guides, e.guides)
         if changed {
             if !e.edit_changed {
                 push_undo(mut e)
@@ -710,17 +985,18 @@ fn motion_select(mut e: Editor, x: i64, y: i64) -> bool {
             }
             e.annotations[idx] = na
         }
-        return changed
+        return changed || guides_changed
     }
     false
 }
 
-fn release_select(mut e: Editor, x: i64, y: i64) {
-    if e.edit_drag != .None {
-        let _ = motion_select(mut e, x, y)
-        e.edit_drag = EditDrag.None
+fn release_select(mut e: Editor, x: i64, y: i64, mods: DragMods) {
+    if active_drag(e) != .None {
+        let _ = motion_select(mut e, x, y, mods)
+        e.canvas = .Idle
         e.edit_changed = false
     }
+    e.guides = SnapGuides.none()
     update_select_hover(mut e, x, y)
 }
 
@@ -737,7 +1013,7 @@ fn delete_selected(mut e: Editor) {
 }
 
 /// Nudges the selected annotation. Consecutive arrow-key presses coalesce into
-/// one undo entry (see `nudge_active`) so held-key moves undo in one step.
+/// one undo entry (see `NudgeState`) so held-key moves undo in one step.
 fn nudge_selected(mut e: Editor, dx: f64, dy: f64) {
     let idx = match e.sel_idx {
         .Some(i) if i < e.annotations.len() => i,
@@ -747,10 +1023,10 @@ fn nudge_selected(mut e: Editor, dx: f64, dy: f64) {
     let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
     let (cdx, cdy) = clamp_move(b, dx, dy, bounds)
     if cdx != 0.0 || cdy != 0.0 {
-        if !e.nudge_active {
+        if e.nudge is .Idle {
             push_undo(mut e)
         }
-        e.nudge_active = true
+        e.nudge = .Active
         e.annotations[idx] = moved_annotation(e.annotations[idx], cdx, cdy)
     }
 }
@@ -787,17 +1063,44 @@ fn restyle_selected_size(mut e: Editor, idx: u64) {
 fn apply_color(mut e: Editor, idx: u64) {
     let i = if idx > 7u64 { 7u64 } else { idx }
     e.color_idx = i
-    if e.has_draft {
+    e.custom_color = .None
+    if is_drafting(e) {
         e.draft.color = palette_color(i)
     } else {
         restyle_selected_color(mut e, palette_color(i))
     }
 }
 
+/// Applies a sampled colour: reuses a palette swatch when it matches exactly,
+/// otherwise stores it as the active custom colour.
+fn apply_picked_color(mut e: Editor, col: Rgba) {
+    let p = palette()
+    let matched: Option<u64> = .None
+    for i in 0..8u64 {
+        if p[i].r == col.r && p[i].g == col.g && p[i].b == col.b {
+            matched = .Some(i)
+        }
+    }
+    match matched {
+        .Some(i) => {
+            e.color_idx = i
+            e.custom_color = .None
+        },
+        .None => {
+            e.custom_color = .Some(Rgba { r: col.r, g: col.g, b: col.b, a: 255 })
+        },
+    }
+    if is_drafting(e) {
+        e.draft.color = col
+    } else {
+        restyle_selected_color(mut e, col)
+    }
+}
+
 fn apply_size(mut e: Editor, idx: u64) {
     let i = if idx > 2u64 { 2u64 } else { idx }
     e.size_idx = i
-    if e.has_draft {
+    if is_drafting(e) {
         match e.tool {
             .Number => e.draft.width = number_radius(i),
             .Text => e.draft.width = text_size(i),
@@ -809,15 +1112,18 @@ fn apply_size(mut e: Editor, idx: u64) {
 }
 
 /// Updates the draft to the pointer. Returns true only when the draft's
-/// geometry changed, so duplicate motion events do not force a redraw.
-fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) -> bool {
-    if !e.has_draft { return false }
+/// geometry or snap guides changed, so duplicate motion events do not force a
+/// redraw.
+priv fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool, snap_enabled: bool) -> bool {
+    if !is_drafting(e) { return false }
     let rw = e.area.w.to_f64()
     let rh = e.area.h.to_f64()
     let fx = clampf((x - e.area.x).to_f64(), 0.0, rw)
     let fy = clampf((y - e.area.y).to_f64(), 0.0, rh)
+    let old_guides = e.guides
     match e.tool {
         .Pencil | .Marker => {
+            e.guides = SnapGuides.none()
             let n = e.draft.points.len()
             if n > 0 {
                 let last = e.draft.points[n - 1u64]
@@ -825,7 +1131,7 @@ fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) -> bool {
                     e.draft.points.push(Point { x: fx, y: fy })
                     return true
                 }
-                return false
+                return !SnapGuides.same(old_guides, e.guides)
             }
             e.draft.points.push(Point { x: fx, y: fy })
             true
@@ -837,24 +1143,33 @@ fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) -> bool {
             if shift {
                 let bounds = FBox.new(0.0, 0.0, rw, rh)
                 constrain_draft(mut next, true, bounds)
+                e.guides = SnapGuides.none()
+            } else if snap_enabled {
+                let lines = annotation_snap_lines(e, .None)
+                let hit = snap_point(fx, fy, lines, SNAP_THRESHOLD, true)
+                next.x2 = hit.x
+                next.y2 = hit.y
+                e.guides = hit.guides.shifted(e.area.x.to_f64(), e.area.y.to_f64())
+            } else {
+                e.guides = SnapGuides.none()
             }
             let changed = (next.x2 - e.draft.x2).abs() > 0.000001 || (next.y2 - e.draft.y2).abs() > 0.000001
             if changed {
                 e.draft = next
             }
-            changed
+            changed || !SnapGuides.same(old_guides, e.guides)
         },
     }
 }
 
-fn release_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
-    if !e.has_draft { return }
-    let _ = motion_canvas(mut e, x, y, shift)
+priv fn release_canvas(mut e: Editor, x: i64, y: i64, shift: bool, snap_enabled: bool) {
+    if !is_drafting(e) { return }
+    let _ = motion_canvas(mut e, x, y, shift, snap_enabled)
     let dx = (e.draft.x2 - e.draft.x1).abs()
     let dy = (e.draft.y2 - e.draft.y1).abs()
     let keep = match e.tool {
         .Pencil | .Marker => e.draft.points.len() >= 2,
-        .Rect | .Ellipse | .Censor => dx >= 3.0 && dy >= 3.0,
+        .Rect | .Ellipse | .Censor | .Blur => dx >= 3.0 && dy >= 3.0,
         _ => dx + dy >= 4.0,
     }
     if keep {
@@ -862,7 +1177,8 @@ fn release_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
         let a = e.draft.duplicate()
         e.annotations.push(a)
     }
-    e.has_draft = false
+    e.canvas = .Idle
+    e.guides = SnapGuides.none()
 }
 
 fn encode_current(e: Editor) -> Option<(Vec<u8>, u64, u64)> needs { Cr } {
@@ -876,20 +1192,71 @@ fn encode_current(e: Editor) -> Option<(Vec<u8>, u64, u64)> needs { Cr } {
 }
 
 fn do_copy(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if e.text_active { commit_text(mut e) }
+    if is_typing(e) { commit_text(mut e) }
     let .Some((png, w, h)) = encode_current(e) else {
         toast(mut e, "Could not encode the image")
         return .None
     }
     if copy_png(png) {
-        return .Some(EditorResult.Copied { w, h })
+        return .Some(EditorResult.Copied { w, h, x: e.area.x, y: e.area.y })
     }
     toast(mut e, "Copy failed. Is xclip installed and DISPLAY set?")
     .None
 }
 
+/// Writes the flattened PNG to a scratch file and opens it with
+/// `$SCREENGRAB_OPEN_CMD` (the command receives the file path) or `xdg-open`.
+fn do_open_external(mut e: Editor) needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if is_typing(e) { commit_text(mut e) }
+    let .Some((png, _, _)) = encode_current(e) else {
+        toast(mut e, "Could not encode the image")
+        return
+    }
+    let tf = try { std.fs_ops.TempFile.create("screengrab-open-")? } catch {
+        std.sys.IoError { .. } => {
+            toast(mut e, "Could not create a temporary image")
+            return
+        },
+    }
+    let wrote = try { std.fs_ops.TempFile.write_all(tf, png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.fs_ops.TempFile.remove(move tf)
+        toast(mut e, "Could not write a temporary image")
+        return
+    }
+    let path = std.fs_ops.TempFile.path(tf).clone()
+    let closed = try { std.fs_ops.TempFile.close(move tf)?; true } catch { std.sys.IoError { .. } => false }
+    if !closed {
+        toast(mut e, "Could not finish the temporary image")
+        return
+    }
+    let cmd = match std.sys.Env.var("SCREENGRAB_OPEN_CMD") {
+        .Some(prog) => std.sys.shell_command("\"$prog\" \"$path\""),
+        .None => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, path)
+            c
+        },
+    }
+    let ok = try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if ok {
+        toast(mut e, "Opened in external app")
+    } else {
+        toast(mut e, "Could not open in external app")
+    }
+}
+
 fn do_save(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if e.text_active { commit_text(mut e) }
+    if is_typing(e) { commit_text(mut e) }
     let .Some((png, w, h)) = encode_current(e) else {
         toast(mut e, "Could not encode the image")
         return .None
@@ -907,11 +1274,11 @@ fn do_save(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sy
             return .None
         },
     }
-    .Some(EditorResult.Saved { path: saved, w, h })
+    .Some(EditorResult.Saved { path: saved, w, h, x: e.area.x, y: e.area.y })
 }
 
 fn do_pin(mut e: Editor) -> Option<EditorResult> needs { Cr } {
-    if e.text_active { commit_text(mut e) }
+    if is_typing(e) { commit_text(mut e) }
     let img = flatten(e.base, e.annotations)
     .Some(EditorResult.Pinned { image: img, x: e.area.x.to_i32(), y: e.area.y.to_i32() })
 }
@@ -946,6 +1313,7 @@ fn draw_icon_tool(mut c: Canvas, t: Tool, cx: f64, cy: f64, col: Rgba, a: f64) n
         .Text => .TextT,
         .Number => .NumberCircleOne,
         .Censor => .Checkerboard,
+        .Blur => .Blur,
     }
     draw_icon(mut c, icon, cx, cy, 24.0, col, a)
 }
@@ -1097,7 +1465,7 @@ fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
             .Color(i) => {
                 let cx = li.x + li.w / 2.0
                 let cy = li.y + li.h / 2.0
-                let selected = e.color_idx == i
+                let selected = e.color_idx == i && e.custom_color is .None
                 if selected {
                     c.ring(cx, cy, 11.2, 2.2, color_white(), 0.98)
                 } else if hovered {
@@ -1160,10 +1528,10 @@ fn draw_editor_help(mut c: Canvas, wf: f64, hf: f64) needs { Cr } {
     c.text(x + 28.0, y + 40.0, 19.0, "Editor shortcuts", color_white(), 0.97, true)
     let kx = x + 32.0
     help_head_e(mut c, kx, y + 72.0, "Tools and style")
-    help_row_e(mut c, kx, y + 96.0, "V  +  A L R O P M T N B", "Select · Arrow · Line · Rect · Ellipse · Pencil · Marker · Text · Number · Censor")
+    help_row_e(mut c, kx, y + 96.0, "V  +  A L R O P M T N B U", "Select · shapes · freehand · text · number · censor · blur")
     help_row_e(mut c, kx, y + 119.0, "Tab  /  Shift+Tab", "Next / previous tool")
     help_row_e(mut c, kx, y + 142.0, "1 – 8  /  [  ]", "Colour  /  smaller or larger stroke or text")
-    help_row_e(mut c, kx, y + 165.0, "Shift + drag", "Square / circle · 45° line snap")
+    help_row_e(mut c, kx, y + 165.0, "Shift + drag", "Square / circle · 45° line snap · symmetric area resize (V)")
     help_head_e(mut c, kx, y + 198.0, "Select tool (V)")
     help_row_e(mut c, kx, y + 222.0, "Click annotation", "Select by its shape · drag moves · handles resize · Del deletes")
     help_row_e(mut c, kx, y + 245.0, "Drag empty area", "Move the capture area (annotations follow their pixels)")
@@ -1179,8 +1547,8 @@ fn draw_editor_help(mut c: Canvas, wf: f64, hf: f64) needs { Cr } {
     help_head_e(mut c, kx, y + 496.0, "Actions")
     help_row_e(mut c, kx, y + 520.0, "Enter  /  Ctrl+C  /  C", "Copy to clipboard and close")
     help_row_e(mut c, kx, y + 543.0, "Ctrl+S  /  S", "Save PNG and close")
-    help_row_e(mut c, kx, y + 566.0, "Ctrl+P", "Pin on screen and close")
-    help_row_e(mut c, kx, y + 589.0, "Esc  /  ?  F1", "Deselect or cancel  ·  toggle this help")
+    help_row_e(mut c, kx, y + 566.0, "Ctrl+P  /  Ctrl+O", "Pin on screen  /  open in external app")
+    help_row_e(mut c, kx, y + 589.0, "G  /  Esc  /  ?  F1", "Colour picker  ·  deselect or cancel  ·  toggle help")
 }
 
 fn edit_handle_list() -> [Handle; 8] {
@@ -1227,7 +1595,7 @@ priv fn draw_shape_selection(mut c: Canvas, a: Annotation, ox: f64, oy: f64, hov
             c.line(a.x1 + ox, a.y1 + oy, a.x2 + ox, a.y2 + oy, 1.8, color_blue(), 0.72)
         },
         .Pencil | .Marker => highlight_polyline(mut c, a.points, ox, oy),
-        .Text | .Censor => {
+        .Text | .Censor | .Blur => {
             let b = annotation_box(a)
             c.stroke_round_rect(b.x + ox, b.y + oy, b.w, b.h, 4.0, 1.5, color_blue(), 0.95)
         },
@@ -1309,6 +1677,32 @@ priv fn draw_region_handles(mut c: Canvas, area: Rect, hovered: Handle, active: 
     }
 }
 
+fn draw_picker_preview(mut c: Canvas, e: Editor) needs { Cr } {
+    let col = pick_color_at(e, e.mouse_x, e.mouse_y)
+    let hex = hex_color(col)
+    let lum = (col.r.to_u64() * 299u64 + col.g.to_u64() * 587u64 + col.b.to_u64() * 114u64) / 1000u64
+    let edge_col = if lum < 90u64 { color_white() } else { color_black() }
+    let wf = c.w.to_f64()
+    let hf = c.h.to_f64()
+    let mx = e.mouse_x.to_f64()
+    let my = e.mouse_y.to_f64()
+    c.ring(mx, my, 8.0, 1.6, color_white(), 0.92)
+    c.ring(mx, my, 9.4, 1.4, color_black(), 0.55)
+    let w = 204.0
+    let h = 64.0
+    let px = if mx + 24.0 + w > wf - 8.0 { mx - 24.0 - w } else { mx + 24.0 }
+    let x = clampf(px, 8.0, f64_max(wf - w - 8.0, 8.0))
+    let y = clampf(my + 24.0, 8.0, f64_max(hf - h - 8.0, 8.0))
+    c.fill_round_rect(x, y + 3.0, w, h, 10.0, color_black(), 0.38)
+    c.fill_round_rect(x, y, w, h, 10.0, color_ink(), 0.98)
+    c.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, 1.0, color_white(), 0.18)
+    c.fill_round_rect(x + 10.0, y + 12.0, 40.0, 40.0, 8.0, col, 1.0)
+    c.stroke_round_rect(x + 10.5, y + 12.5, 39.0, 39.0, 7.5, 1.0, edge_col, if lum < 90u64 { 0.55 } else { 0.32 })
+    c.text_mid(x + 60.0, y + 22.0, 14.0, hex, color_white(), 0.98, true)
+    c.text_mid(x + 60.0, y + 40.0, 11.0, "R ${col.r}  G ${col.g}  B ${col.b}", color_white(), 0.72, false)
+    c.text_mid(x + 60.0, y + 54.0, 10.0, "Click to copy · Esc cancels", color_white(), 0.48, false)
+}
+
 fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
     let wf = c.w.to_f64()
     let hf = c.h.to_f64()
@@ -1330,17 +1724,19 @@ fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
         let a = e.annotations[i]
         draw_annotation_cached(mut c, a, e.base, mut e.censor_cache, i)
     }
-    if e.has_draft {
+    if is_drafting(e) {
         draw_annotation_cached(mut c, e.draft, e.base, mut e.censor_cache, e.annotations.len())
     }
-    if e.text_active {
+    if is_typing(e) {
         let size = text_size(e.size_idx)
-        let col = palette_color(e.color_idx)
+        let col = active_color(e)
         c.text_shadow(e.text_x, e.text_y + size, size, e.text_buf, col, 1.0, true)
         let tw = c.text_width(size, e.text_buf, true)
         c.fill_rect(e.text_x + tw + 2.0, e.text_y + 2.0, 2.0, size * 1.0, col, 0.92)
     }
     c.restore()
+
+    draw_snap_guides(mut c, e.guides, wf, hf)
 
     // Select tool: capture-area handles, plus the annotation frame when one is selected.
     if e.tool is .Select {
@@ -1348,11 +1744,12 @@ fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
             .Some(i) if i < e.annotations.len() => true,
             _ => false,
         }
-        draw_region_handles(mut c, e.area, e.hover_area_handle, e.edit_handle, e.edit_drag is .ResizeArea, !has_sel)
+        let drag = active_drag(e)
+        draw_region_handles(mut c, e.area, e.hover_area_handle, e.edit_handle, drag is .ResizeArea, !has_sel)
         if has_sel {
             match e.sel_idx {
                 .Some(i) if i < e.annotations.len() => {
-                    let dragging = e.edit_drag is .Resize || e.edit_drag is .Endpoint || e.edit_drag is .Radius
+                    let dragging = drag is .Resize || drag is .Endpoint || drag is .Radius
                     draw_shape_selection(mut c, e.annotations[i], rx, ry, e.hover_edit_handle, e.edit_handle, dragging, e.annotations[i].tool.name())
                 },
                 _ => {}
@@ -1366,6 +1763,10 @@ fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
 
     draw_toolbar(e, mut c)
 
+    if is_picking(e) {
+        draw_picker_preview(mut c, e)
+    }
+
     if e.toast is .Some(msg) {
         let tw = c.text_width(13.0, msg, false)
         let pw = tw + 36.0
@@ -1376,7 +1777,7 @@ fn render_editor(mut e: Editor, mut c: Canvas) needs { Cr } {
         c.text_mid_centered(tx + pw / 2.0, ty + 18.0, 13.0, msg, color_white(), 0.98, true)
     }
 
-    if e.show_help {
+    if e.help is .Shown {
         draw_editor_help(mut c, wf, hf)
     }
 }
@@ -1393,6 +1794,8 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
     let w = screen.w.to_u32()
     let h = screen.h.to_u32()
     let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
+    let wins = list_windows(screen.d, screen.root)
+    let screen_lines = screen_snap_lines(mons, wins, 0u64, screen.w, screen.h)
     let tbounds = monitor_for_area(mons, area, screen.w.to_i64(), screen.h.to_i64())
     let toolbar = build_toolbar(area, tbounds)
     let mask = KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | LEAVE_WINDOW_MASK
@@ -1411,12 +1814,12 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
         annotations: [],
         undo: [],
         redo: [],
-        has_draft: false,
+        canvas: .Idle,
         draft: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
         tool: .Arrow,
         color_idx: 0,
+        custom_color: .None,
         size_idx: 1,
-        text_active: false,
         text_buf: "",
         text_x: 0.0,
         text_y: 0.0,
@@ -1428,9 +1831,8 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
         toast: .None,
         toast_until: 0,
         cursor_shape: XC_CROSSHAIR,
-        show_help: false,
+        help: .Hidden,
         sel_idx: .None,
-        edit_drag: EditDrag.None,
         edit_origin: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
         edit_box: FBox.new(0.0, 0.0, 0.0, 0.0),
         edit_handle: Handle.None,
@@ -1444,8 +1846,10 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
         area_origin: area,
         hover_area_handle: Handle.None,
         hover_area_inside: false,
-        nudge_active: false,
+        nudge: .Idle,
         censor_cache: [],
+        screen_lines,
+        guides: SnapGuides.none(),
         config: cfg,
     }
 
@@ -1467,12 +1871,12 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let ksym = key.keysym
                 let is_arrow = ksym == KEY_LEFT || ksym == KEY_RIGHT || ksym == KEY_UP || ksym == KEY_DOWN
                 // Any key other than an arrow nudge ends a held-key undo burst.
-                if !(is_arrow && e.tool is .Select && !ctrl && !e.text_active && !e.show_help) {
-                    e.nudge_active = false
+                if !(is_arrow && e.tool is .Select && !ctrl && !is_typing(e) && e.help is .Hidden) {
+                    e.nudge = .Idle
                 }
-                if e.show_help {
+                if e.help is .Shown {
                     // Any key closes the shortcut card without firing its action.
-                    e.show_help = false
+                    e.help = .Hidden
                     dirty = true
                 } else if ctrl {
                     let fired: Option<EditorResult> = .None
@@ -1480,6 +1884,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                         0x63u64 | 0x43u64 => fired = do_copy(mut e),         // c / C
                         0x73u64 | 0x53u64 => fired = do_save(mut e),         // s / S
                         0x70u64 | 0x50u64 => fired = do_pin(mut e),          // p / P
+                        0x6fu64 | 0x4fu64 => do_open_external(mut e),        // o / O
                         0x7au64 | 0x5au64 => { if shift { redo(mut e) } else { undo(mut e) } }, // z / Z
                         0x79u64 | 0x59u64 => redo(mut e),                    // y / Y
                         _ => {}
@@ -1489,9 +1894,9 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                         .None => {}
                     }
                     dirty = true
-                } else if e.text_active {
+                } else if is_typing(e) {
                     if key.keysym == KEY_ESCAPE {
-                        e.text_active = false
+                        e.canvas = .Idle
                         e.text_buf = ""
                     } else if key.keysym == KEY_RETURN {
                         commit_text(mut e)
@@ -1501,6 +1906,11 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                         e.text_buf.push(key.text)
                     }
                     dirty = true
+                } else if is_picking(e) {
+                    if ksym == KEY_ESCAPE || ksym == 0x67u64 || ksym == 0x47u64 {
+                        e.canvas = .Idle
+                        dirty = true
+                    }
                 } else {
                     let k = ksym
                     if k == KEY_ESCAPE {
@@ -1537,17 +1947,20 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                                 move_selection(e.area, ix, iy, full)
                             }
                             if na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h {
-                                if !e.nudge_active {
+                                if e.nudge is .Idle {
                                     push_undo(mut e)
                                 }
-                                e.nudge_active = true
+                                e.nudge = .Active
                                 apply_area(mut e, na)
                             }
                             update_select_hover(mut e, e.mouse_x, e.mouse_y)
                         }
                         dirty = true
+                    } else if k == 0x67u64 || k == 0x47u64 { // g / G: colour picker
+                        toggle_picker(mut e)
+                        dirty = true
                     } else if k == 0x3fu64 || k == KEY_F1 {
-                        e.show_help = true
+                        e.help = .Shown
                         dirty = true
                     } else if k == KEY_TAB {
                         cycle_tool(mut e, shift)
@@ -1592,26 +2005,39 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
-                e.nudge_active = false
-                if e.show_help {
-                    e.show_help = false
+                e.nudge = .Idle
+                e.guides = SnapGuides.none()
+                if e.help is .Shown {
+                    e.help = .Hidden
+                    dirty = true
+                } else if btn == BUTTON_WHEEL_UP || btn == BUTTON_WHEEL_DOWN {
+                    step_size(mut e, if btn == BUTTON_WHEEL_UP { -1 } else { 1 })
                     dirty = true
                 } else if btn == BUTTON_LEFT {
-                    match item_at(e, x, y) {
-                        .Some(id) => { e.pressed = .Some(id); dirty = true },
-                        .None => {
-                            if !in_panel(e, x, y) {
-                                press_canvas(mut e, x, y)
-                                dirty = true
-                            }
-                        },
+                    if is_picking(e) {
+                        pick_color_click(mut e, x, y)
+                        dirty = true
+                    } else {
+                        match item_at(e, x, y) {
+                            .Some(id) => { e.pressed = .Some(id); dirty = true },
+                            .None => {
+                                if !in_panel(e, x, y) {
+                                    let alt = (ev_state(ev) & MOD1_MASK) != 0u32
+                                    press_canvas(mut e, x, y, !alt)
+                                    dirty = true
+                                }
+                            },
+                        }
                     }
                 } else if btn == BUTTON_RIGHT {
-                    if e.has_draft {
-                        e.has_draft = false
+                    if is_picking(e) {
+                        e.canvas = .Idle
                         dirty = true
-                    } else if e.text_active {
-                        e.text_active = false
+                    } else if is_drafting(e) {
+                        e.canvas = .Idle
+                        dirty = true
+                    } else if is_typing(e) {
+                        e.canvas = .Idle
                         e.text_buf = ""
                         dirty = true
                     } else {
@@ -1625,7 +2051,7 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
-                e.nudge_active = false
+                e.nudge = .Idle
                 if btn == BUTTON_LEFT {
                     match e.pressed {
                         .Some(pid) => {
@@ -1640,12 +2066,15 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                             dirty = true
                         },
                         .None => {
-                            if e.has_draft {
-                                let shift = (ev_state(ev) & SHIFT_MASK) != 0u32
-                                release_canvas(mut e, x, y, shift)
+                            let state = ev_state(ev)
+                            let alt = (state & MOD1_MASK) != 0u32
+                            if is_drafting(e) {
+                                let shift = (state & SHIFT_MASK) != 0u32
+                                release_canvas(mut e, x, y, shift, !alt)
                                 dirty = true
-                            } else if e.tool is .Select && e.edit_drag != .None {
-                                release_select(mut e, x, y)
+                            } else if e.tool is .Select && active_drag(e) != .None {
+                                let mods = DragMods { snap: !alt, symmetric: (state & SHIFT_MASK) != 0u32 }
+                                release_select(mut e, x, y, mods)
                                 dirty = true
                             }
                         },
@@ -1656,15 +2085,20 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                 let y = ev_y_root(ev)
                 e.mouse_x = x
                 e.mouse_y = y
-                e.nudge_active = false
+                e.nudge = .Idle
                 let new_hover = item_at(e, x, y)
                 match e.hover {
                     .Some(old) => match new_hover { .Some(nh) => { if !old.same(nh) { e.hover = new_hover; dirty = true } }, .None => { e.hover = .None; dirty = true } },
                     .None => match new_hover { .Some(_) => { e.hover = new_hover; dirty = true }, .None => {} },
                 }
-                if e.tool is .Select {
-                    if e.edit_drag != .None {
-                        if motion_select(mut e, x, y) {
+                let state = ev_state(ev)
+                let snap_enabled = (state & MOD1_MASK) == 0u32
+                if is_picking(e) {
+                    dirty = true
+                } else if e.tool is .Select {
+                    if active_drag(e) != .None {
+                        let mods = DragMods { snap: snap_enabled, symmetric: (state & SHIFT_MASK) != 0u32 }
+                        if motion_select(mut e, x, y, mods) {
                             dirty = true
                         }
                     } else {
@@ -1678,14 +2112,14 @@ pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: O
                             dirty = true
                         }
                     }
-                } else if e.has_draft {
-                    let shift = (ev_state(ev) & SHIFT_MASK) != 0u32
-                    if motion_canvas(mut e, x, y, shift) {
+                } else if is_drafting(e) {
+                    let shift = (state & SHIFT_MASK) != 0u32
+                    if motion_canvas(mut e, x, y, shift, snap_enabled) {
                         dirty = true
                     }
                 }
             } else if typ == EVENT_LEAVE_NOTIFY {
-                e.nudge_active = false
+                e.nudge = .Idle
                 if e.hover is .Some(_) {
                     e.hover = .None
                     dirty = true

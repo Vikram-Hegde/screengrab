@@ -14,6 +14,7 @@ pub enum Icon {
     TextT
     NumberCircleOne
     Checkerboard
+    Blur
     Undo
     Redo
     Copy
@@ -37,6 +38,7 @@ pub fn draw_icon(mut c: Canvas, icon: Icon, cx: f64, cy: f64, size: f64, col: Rg
         .TextT => draw_icon_ops(mut c, ICON_TEXT_T, cx, cy, size, col, alpha),
         .NumberCircleOne => draw_icon_ops(mut c, ICON_NUMBER_CIRCLE_ONE, cx, cy, size, col, alpha),
         .Checkerboard => draw_icon_ops(mut c, ICON_CHECKERBOARD, cx, cy, size, col, alpha),
+        .Blur => draw_icon_blur(mut c, cx, cy, size, col, alpha),
         .Undo => draw_icon_ops(mut c, ICON_ARROW_U_UP_LEFT, cx, cy, size, col, alpha),
         .Redo => draw_icon_ops(mut c, ICON_ARROW_U_UP_RIGHT, cx, cy, size, col, alpha),
         .Copy => draw_icon_ops(mut c, ICON_COPY, cx, cy, size, col, alpha),
@@ -45,6 +47,21 @@ pub fn draw_icon(mut c: Canvas, icon: Icon, cx: f64, cy: f64, size: f64, col: Rg
         .Check => draw_icon_ops(mut c, ICON_CHECK, cx, cy, size, col, alpha),
         .X => draw_icon_ops(mut c, ICON_X, cx, cy, size, col, alpha),
     }
+}
+
+/// Soft-dot blur glyph used by the Blur annotation tool.
+priv fn draw_icon_blur(mut c: Canvas, cx: f64, cy: f64, size: f64, col: Rgba, alpha: f64) needs { Cr } {
+    let r = size * 0.095
+    let d = size * 0.23
+    c.circle(cx - d, cy - d, r, col, alpha * 0.38)
+    c.circle(cx, cy - d, r * 1.15, col, alpha * 0.62)
+    c.circle(cx + d, cy - d, r, col, alpha * 0.38)
+    c.circle(cx - d, cy, r * 1.15, col, alpha * 0.62)
+    c.circle(cx, cy, r * 1.45, col, alpha)
+    c.circle(cx + d, cy, r * 1.15, col, alpha * 0.62)
+    c.circle(cx - d, cy + d, r, col, alpha * 0.38)
+    c.circle(cx, cy + d, r * 1.15, col, alpha * 0.62)
+    c.circle(cx + d, cy + d, r, col, alpha * 0.38)
 }
 
 priv fn draw_icon_ops(mut c: Canvas, ops: [f64], cx: f64, cy: f64, size: f64, col: Rgba, alpha: f64) needs { Cr } {

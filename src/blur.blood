@@ -1,0 +1,193 @@
+/// Pure box-blur helper for the Blur annotation tool.
+namespace screengrab
+
+fn blur_clamp_coord(v: i64, max_index: i64) -> i64 {
+    if v < 0 {
+        0
+    } else if v > max_index {
+        max_index
+    } else {
+        v
+    }
+}
+
+/// Returns a blurred copy of `area` (clamped to `src`) with a box-blur radius
+/// `radius`. Uses clamped edge sampling (no dark borders) and leaves the rest
+/// of the image untouched.
+pub fn Bitmap.blurred_patch(src: Bitmap, area: Rect, radius: i64) -> Bitmap {
+    let r = area.intersect(src.bounds())
+    if r.is_empty() {
+        return Bitmap.new(0, 0)
+    }
+    if radius <= 0 {
+        return src.crop(r)
+    }
+    // Keep the window count and sums comfortably inside i64/u64.
+    let rad = i64_min(radius, 1000000000)
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let cw = r.w.to_u64()
+    let ch = r.h.to_u64()
+    let count = (rad * 2 + 1).to_u64()
+    let half = count / 2u64
+
+    // Horizontal pass needs every source row the vertical window can reach.
+    let row_start = i64_max(0, r.y - rad)
+    let row_end = i64_min(sh - 1, r.y + r.h - 1 + rad)
+    let nrows = (row_end - row_start + 1).to_u64()
+    let temp = Bitmap.new(cw, nrows)
+
+    let sy = row_start
+    while sy <= row_end {
+        // Initial window centred on the crop's left column, with edge clamping.
+        let l = r.x - rad
+        let hi_x = r.x + rad
+        let c0: u64 = if l < 0 {
+            let hi = i64_min(hi_x, -1)
+            if hi >= l { (hi - l + 1).to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let cl: u64 = if hi_x > sw - 1 {
+            let lo = i64_max(l, sw)
+            if hi_x >= lo { (hi_x - lo + 1).to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let ix0 = i64_max(l, 0)
+        let ix1 = i64_min(hi_x, sw - 1)
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let sa: u64 = 0
+        let ix = ix0
+        while ix <= ix1 {
+            let p = src.get_pixel(ix, sy)
+            sr += p.r.to_u64()
+            sg += p.g.to_u64()
+            sb += p.b.to_u64()
+            sa += p.a.to_u64()
+            ix += 1
+        }
+        if c0 > 0u64 {
+            let p = src.get_pixel(0, sy)
+            sr += p.r.to_u64() * c0
+            sg += p.g.to_u64() * c0
+            sb += p.b.to_u64() * c0
+            sa += p.a.to_u64() * c0
+        }
+        if cl > 0u64 {
+            let p = src.get_pixel(sw - 1, sy)
+            sr += p.r.to_u64() * cl
+            sg += p.g.to_u64() * cl
+            sb += p.b.to_u64() * cl
+            sa += p.a.to_u64() * cl
+        }
+        let ty = sy - row_start
+        temp.set_pixel(0, ty, Rgba {
+            r: ((sr + half) / count).to_u8(),
+            g: ((sg + half) / count).to_u8(),
+            b: ((sb + half) / count).to_u8(),
+            a: ((sa + half) / count).to_u8(),
+        })
+
+        // Slide the horizontal window one pixel at a time.
+        let x: i64 = 1
+        while x < r.w {
+            let prev = r.x + x - 1
+            let out_x = blur_clamp_coord(prev - rad, sw - 1)
+            let in_x = blur_clamp_coord(prev + rad + 1, sw - 1)
+            let po = src.get_pixel(out_x, sy)
+            let pi = src.get_pixel(in_x, sy)
+            sr = sr - po.r.to_u64() + pi.r.to_u64()
+            sg = sg - po.g.to_u64() + pi.g.to_u64()
+            sb = sb - po.b.to_u64() + pi.b.to_u64()
+            sa = sa - po.a.to_u64() + pi.a.to_u64()
+            temp.set_pixel(x, ty, Rgba {
+                r: ((sr + half) / count).to_u8(),
+                g: ((sg + half) / count).to_u8(),
+                b: ((sb + half) / count).to_u8(),
+                a: ((sa + half) / count).to_u8(),
+            })
+            x += 1
+        }
+        sy += 1
+    }
+
+    // Vertical pass over each column, again with edge-clamped sampling.
+    let out = Bitmap.new(cw, ch)
+    let x: i64 = 0
+    while x < r.w {
+        let l = r.y - rad
+        let hi_y = r.y + rad
+        let c0: u64 = if l < 0 {
+            let hi = i64_min(hi_y, -1)
+            if hi >= l { (hi - l + 1).to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let cl: u64 = if hi_y > sh - 1 {
+            let lo = i64_max(l, sh)
+            if hi_y >= lo { (hi_y - lo + 1).to_u64() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let iy0 = i64_max(l, 0)
+        let iy1 = i64_min(hi_y, sh - 1)
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let sa: u64 = 0
+        let iy = iy0
+        while iy <= iy1 {
+            let p = temp.get_pixel(x, iy - row_start)
+            sr += p.r.to_u64()
+            sg += p.g.to_u64()
+            sb += p.b.to_u64()
+            sa += p.a.to_u64()
+            iy += 1
+        }
+        if c0 > 0u64 {
+            let p = temp.get_pixel(x, 0 - row_start)
+            sr += p.r.to_u64() * c0
+            sg += p.g.to_u64() * c0
+            sb += p.b.to_u64() * c0
+            sa += p.a.to_u64() * c0
+        }
+        if cl > 0u64 {
+            let p = temp.get_pixel(x, (sh - 1) - row_start)
+            sr += p.r.to_u64() * cl
+            sg += p.g.to_u64() * cl
+            sb += p.b.to_u64() * cl
+            sa += p.a.to_u64() * cl
+        }
+        out.set_pixel(x, 0, Rgba {
+            r: ((sr + half) / count).to_u8(),
+            g: ((sg + half) / count).to_u8(),
+            b: ((sb + half) / count).to_u8(),
+            a: ((sa + half) / count).to_u8(),
+        })
+
+        let y: i64 = 1
+        while y < r.h {
+            let prev = r.y + y - 1
+            let out_y = blur_clamp_coord(prev - rad, sh - 1)
+            let in_y = blur_clamp_coord(prev + rad + 1, sh - 1)
+            let po = temp.get_pixel(x, out_y - row_start)
+            let pi = temp.get_pixel(x, in_y - row_start)
+            sr = sr - po.r.to_u64() + pi.r.to_u64()
+            sg = sg - po.g.to_u64() + pi.g.to_u64()
+            sb = sb - po.b.to_u64() + pi.b.to_u64()
+            sa = sa - po.a.to_u64() + pi.a.to_u64()
+            out.set_pixel(x, y, Rgba {
+                r: ((sr + half) / count).to_u8(),
+                g: ((sg + half) / count).to_u8(),
+                b: ((sb + half) / count).to_u8(),
+                a: ((sa + half) / count).to_u8(),
+            })
+            y += 1
+        }
+        x += 1
+    }
+    out
+}

@@ -1,0 +1,79 @@
+/// Pure tests for Shift-symmetric selection resizing around a fixed center.
+namespace screengrab
+
+test "symmetric resize BR corner keeps center and grows both sides" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let g = resize_selection_symmetric(r, .BR, 350, 275, bounds)
+    assert g.x == 50 && g.y == 75 && g.w == 300 && g.h == 200
+    assert g.x + g.w / 2 == 200 && g.y + g.h / 2 == 175
+    // Both opposite edges moved outward by the same amount.
+    assert r.x - g.x == g.right() - r.right()
+    assert r.y - g.y == g.bottom() - r.bottom()
+}
+
+test "symmetric resize TL corner shrinks both sides around center" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let s = resize_selection_symmetric(r, .TL, 150, 150, bounds)
+    assert s.x == 150 && s.y == 150 && s.w == 100 && s.h == 50
+    assert s.x + s.w / 2 == 200 && s.y + s.h / 2 == 175
+    assert s.x - r.x == r.right() - s.right()
+    assert s.y - r.y == r.bottom() - s.bottom()
+}
+
+test "symmetric resize R edge changes only width" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let w = resize_selection_symmetric(r, .R, 350, 999, bounds)
+    assert w.x == 50 && w.w == 300
+    assert w.y == r.y && w.h == r.h
+    let l = resize_selection_symmetric(r, .L, 50, -999, bounds)
+    assert l.x == 50 && l.w == 300
+    assert l.y == r.y && l.h == r.h
+}
+
+test "symmetric resize B edge changes only height" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let b = resize_selection_symmetric(r, .B, 999, 300, bounds)
+    assert b.y == 50 && b.h == 250
+    assert b.x == r.x && b.w == r.w
+    let t = resize_selection_symmetric(r, .T, -999, 50, bounds)
+    assert t.y == 50 && t.h == 250
+    assert t.x == r.x && t.w == r.w
+}
+
+test "symmetric resize clamps far pointers inside bounds on the smaller side" {
+    let bounds = Rect.new(0, 0, 500, 400)
+    let r = Rect.new(50, 50, 100, 100)
+    let out = resize_selection_symmetric(r, .BR, 9000000000, -9000000000, bounds)
+    // Center (100, 100): left room is 100, right room is 400, so half = 100.
+    assert out.x == 0 && out.w == 200
+    assert out.y == 0 && out.h == 200
+    assert out.x + out.w / 2 == 100 && out.y + out.h / 2 == 100
+    // Mirroring is symmetric regardless of which direction the pointer is.
+    let other = resize_selection_symmetric(r, .TL, -9000000000, 9000000000, bounds)
+    assert other == out
+}
+
+test "symmetric resize enforces minimum size around the center" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let m = resize_selection_symmetric(r, .BR, 200, 175, bounds)
+    assert m.w == MIN_SELECTION && m.h == MIN_SELECTION
+    assert m.x + m.w / 2 == 200 && m.y + m.h / 2 == 175
+    // Odd starting dimensions still end at least MIN_SELECTION wide/tall.
+    let odd = Rect.new(100, 100, 21, 15)
+    let mo = resize_selection_symmetric(odd, .TL, 110, 107, bounds)
+    assert mo.w >= MIN_SELECTION && mo.h >= MIN_SELECTION
+    assert mo.x + mo.w / 2 == 110 && mo.y + mo.h / 2 == 107
+}
+
+test "symmetric resize ignores P1 P2 and None handles" {
+    let bounds = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    assert resize_selection_symmetric(r, .P1, 350, 275, bounds) == r
+    assert resize_selection_symmetric(r, .P2, 350, 275, bounds) == r
+    assert resize_selection_symmetric(r, .None, 350, 275, bounds) == r
+}

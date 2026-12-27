@@ -116,3 +116,22 @@ test "cli rejects record flags on history pin help and version" {
     let pok = parse_args(["pin", "--", "-weird.png"])
     assert pok.error.len() == 0 && pok.cmd is .Pin && pok.file == "-weird.png"
 }
+
+test "cli print-geometry and history pick options" {
+    let g = parse_args(["area", "--no-edit", "--print-geometry"])
+    assert g.error.len() == 0 && g.print_geometry
+    let g2 = parse_args(["full", "--print-geometry", "--no-edit"])
+    assert g2.error.len() == 0 && g2.print_geometry
+    let bad = parse_args(["record", "--print-geometry"])
+    assert bad.error.len() > 0 && bad.error.contains("--print-geometry")
+    let bad2 = parse_args(["pin", "x.png", "--print-geometry"])
+    assert bad2.error.len() > 0 && bad2.error.contains("--print-geometry")
+
+    let pick = parse_args(["history", "--pick", "12"])
+    assert pick.error.len() == 0 && pick.history_pick && pick.history_n == 12
+    let bad3 = parse_args(["area", "--pick"])
+    assert bad3.error.len() > 0 && bad3.error.contains("--pick")
+    assert geometry_text(Rect.new(10, 20, 300, 200)) == "300x200+10+20"
+    assert hex_color(Rgba { r: 255, g: 59, b: 48, a: 255 }) == "#ff3b30"
+    assert hex_color(Rgba { r: 0, g: 0, b: 0, a: 255 }) == "#000000"
+}

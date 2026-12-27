@@ -20,6 +20,14 @@ pub fn x11grab_input(disp: str, r: Rect) -> str {
     }
 }
 
+/// Signal forwarding state while waiting on a child ffmpeg process: the first
+/// received signal is relayed once, later signals are ignored.
+@derive(Copy, Eq)
+priv enum SignalRelay {
+    Listening
+    Forwarded
+}
+
 /// Runs one ffmpeg command while watching `watcher` for SIGINT/SIGTERM.
 /// Returns `(exit_code, error_detail, interrupted, normal_exit)`.
 ///
@@ -35,8 +43,7 @@ fn run_ffmpeg(cmd: std.sys.Command, watcher: std.sys.SignalWatcher) -> (u8, str,
         std.sys.IoError { .. } => return (1u8, "screengrab: could not run ffmpeg (is it installed?)", false, false),
     }
     let pid = child.pid().to_u64()
-    let interrupted = false
-    let forwarded = false
+    let relay = SignalRelay.Listening
     let err_bytes = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
     while exit is .None {
@@ -53,9 +60,8 @@ fn run_ffmpeg(cmd: std.sys.Command, watcher: std.sys.SignalWatcher) -> (u8, str,
         let sig: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, .Some(25_000_000u64)) ?? .None
         match sig {
             .Some(s) => {
-                interrupted = true
-                if !forwarded {
-                    forwarded = true
+                if relay is .Listening {
+                    relay = .Forwarded
                     let forwarded_ok = try {
                         std.sys.Process.kill(pid, s.number())?
                         true
@@ -74,6 +80,7 @@ fn run_ffmpeg(cmd: std.sys.Command, watcher: std.sys.SignalWatcher) -> (u8, str,
         }
         exit = waited
     }
+    let interrupted = relay is .Forwarded
     let out = try {
         child.close()?
     } catch {

@@ -191,7 +191,7 @@ test "png encode and decode roundtrip opaque images" {
 
 test "tool shortcuts are unique and cover all tools" {
     let tools = all_tools()
-    assert tools.len() == 10
+    assert tools.len() == 11
     let seen: Vec<str> = []
     let keys: Vec<u8> = []
     for t in tools {
@@ -825,7 +825,7 @@ test "editor toolbar stays on the selected monitor instead of spilling over" {
     let bounds = monitor_for_area(mons, ext, 1920, 2160)
     assert bounds.y == 0 && bounds.h == 1080
     let tb = build_toolbar(ext, bounds)
-    assert tb.w == 766.0 && tb.h == 88.0
+    assert tb.w == 810.0 && tb.h == 88.0
     assert tb.y == 978.0
     assert tb.y + tb.h <= 1080.0 - 8.0 + 0.01
     assert tb.x >= 8.0 && tb.x + tb.w <= 1920.0 - 8.0 + 0.01

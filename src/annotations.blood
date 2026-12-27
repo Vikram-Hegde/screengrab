@@ -14,11 +14,12 @@ pub enum Tool {
     Text
     Number
     Censor
+    Blur
 }
 
 /// Tools in toolbar order.
-pub fn all_tools() -> [Tool; 10] {
-    [.Select, .Arrow, .Line, .Rect, .Ellipse, .Pencil, .Marker, .Text, .Number, .Censor]
+pub fn all_tools() -> [Tool; 11] {
+    [.Select, .Arrow, .Line, .Rect, .Ellipse, .Pencil, .Marker, .Text, .Number, .Censor, .Blur]
 }
 
 pub fn Tool.name(t: Tool) -> str {
@@ -33,6 +34,7 @@ pub fn Tool.name(t: Tool) -> str {
         .Text => "Text"
         .Number => "Number"
         .Censor => "Censor"
+        .Blur => "Blur"
     }
 }
 
@@ -48,6 +50,7 @@ pub fn Tool.shortcut(t: Tool) -> str {
         .Text => "T"
         .Number => "N"
         .Censor => "B"
+        .Blur => "U"
     }
 }
 
@@ -64,6 +67,7 @@ pub fn Tool.key_char(t: Tool) -> u8 {
         .Text => 't'
         .Number => 'n'
         .Censor => 'b'
+        .Blur => 'u'
     }
 }
 
@@ -111,6 +115,8 @@ pub fn number_radius(idx: u64) -> f64 {
 
 /// Pixel block size used by the Censor tool.
 pub const CENSOR_BLOCK: u64 = 14
+/// Box-blur radius used by the Blur tool.
+pub const BLUR_RADIUS: i64 = 10
 
 /// Arrow-head proportions shared by hit testing (`edit.blood`) and rendering
 /// (`gfx.blood`'s `Canvas.arrow`).
@@ -190,7 +196,7 @@ pub fn max_number(xs: Vec<Annotation>) -> u32 {
 pub fn constrain_draft(mut a: Annotation, shift: bool, bounds: FBox) {
     if !shift { return }
     match a.tool {
-        .Rect | .Ellipse | .Censor => {
+        .Rect | .Ellipse | .Censor | .Blur => {
             let dx = a.x2 - a.x1
             let dy = a.y2 - a.y1
             let sx = if dx < 0.0 { -1.0 } else { 1.0 }
@@ -245,7 +251,7 @@ fn draw_polyline(mut c: Canvas, pts: Vec<Point>, width: f64, col: Rgba, alpha: f
 }
 
 /// Draws one annotation onto `c` in region-local coordinates. `base` is the
-/// unannotated region image (needed by Censor to sample pixels).
+/// unannotated region image (needed by Censor/Blur to sample pixels).
 pub fn draw_annotation(mut c: Canvas, a: Annotation, base: Bitmap) needs { Cr } {
     match a.tool {
         .Select => {},
@@ -285,15 +291,23 @@ pub fn draw_annotation(mut c: Canvas, a: Annotation, base: Bitmap) needs { Cr } 
             let label = std.text.show(a.number)
             c.text_mid_centered(a.x1, a.y1, a.width * 1.05, label, label_col, 1.0, true)
         },
-        .Censor => {
+        .Censor | .Blur => {
             let rw = (a.x2 - a.x1).abs()
             let rh = (a.y2 - a.y1).abs()
             if rw < 1.0 || rh < 1.0 { return }
             let rect = censor_rect(a)
-            let patch = base.pixelated_patch(rect, CENSOR_BLOCK)
+            let patch = redaction_patch(base, rect, a.tool)
             if patch.w == 0 || patch.h == 0 { return }
             c.draw_bitmap(patch, rect.x.to_f64(), rect.y.to_f64(), 1.0)
         },
+    }
+}
+
+fn redaction_patch(base: Bitmap, rect: Rect, tool: Tool) -> Bitmap {
+    if tool is .Blur {
+        base.blurred_patch(rect, BLUR_RADIUS)
+    } else {
+        base.pixelated_patch(rect, CENSOR_BLOCK)
     }
 }
 
@@ -306,18 +320,19 @@ fn censor_rect(a: Annotation) -> Rect {
     Rect.new(rx.round().to_i64(), ry.round().to_i64(), rw.round().to_i64(), rh.round().to_i64())
 }
 
-/// Cached pixelated patch for one Censor annotation, keyed by its rectangle.
-/// The editor clears its cache whenever `base` is re-cropped, so equal keys
-/// always mean the same pixels of the same base image.
+/// Cached redaction patch for one Censor/Blur annotation, keyed by its
+/// rectangle and kind. The editor clears its cache whenever `base` is
+/// re-cropped, so equal keys always mean the same pixels of the same base.
 pub struct CensorPatch {
     pub rect: Rect
+    pub tool: Tool
     pub patch: Bitmap
 }
 
-/// Draws an annotation like [[draw_annotation]], but Censor blocks reuse the
-/// cached pixelated patch in `cache[slot]` when their rectangle is unchanged.
+/// Draws an annotation like [[draw_annotation]], but Censor/Blur blocks reuse
+/// the cached patch in `cache[slot]` when their rectangle and kind are unchanged.
 pub fn draw_annotation_cached(mut c: Canvas, a: Annotation, base: Bitmap, mut cache: Vec<CensorPatch>, slot: u64) needs { Cr } {
-    if !(a.tool is .Censor) {
+    if !(a.tool is .Censor) && !(a.tool is .Blur) {
         draw_annotation(mut c, a, base)
         return
     }
@@ -326,11 +341,12 @@ pub fn draw_annotation_cached(mut c: Canvas, a: Annotation, base: Bitmap, mut ca
     if rw < 1.0 || rh < 1.0 { return }
     let rect = censor_rect(a)
     while cache.len() <= slot {
-        cache.push(CensorPatch { rect: Rect.new(0, 0, 0, 0), patch: Bitmap.new(0, 0) })
+        cache.push(CensorPatch { rect: Rect.new(0, 0, 0, 0), tool: .Censor, patch: Bitmap.new(0, 0) })
     }
-    if cache[slot].rect != rect {
+    if cache[slot].rect != rect || cache[slot].tool != a.tool {
         cache[slot].rect = rect
-        cache[slot].patch = base.pixelated_patch(rect, CENSOR_BLOCK)
+        cache[slot].tool = a.tool
+        cache[slot].patch = redaction_patch(base, rect, a.tool)
     }
     let patch = cache[slot].patch
     if patch.w == 0 || patch.h == 0 { return }

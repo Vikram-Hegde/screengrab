@@ -83,6 +83,8 @@ screengrab help | version
 | `--gif` | For `record`, write an animated GIF instead of MP4 (needs `--duration`) |
 | `--fps N` | For `record`, frames per second from 1 to 60 (default 30) |
 | `--duration N` | For `record`, stop after `N` seconds |
+| `--print-geometry` | Print the chosen geometry as `WxH+X+Y` (to stderr when `--stdout` is used) |
+| `--pick` | With `history`, show the interactive thumbnail grid instead of a text list |
 
 ### Picking a region
 
@@ -92,10 +94,11 @@ switches between area and window picking, `F` captures the whole screen, `?` or 
 with all the shortcuts, and `Esc` or right-click cancels.
 
 While you drag, a small loupe follows the pointer and magnifies the pixels under it, and a badge
-shows the current width and height. On a multi-monitor desktop, the overlay and toolbar stay on
-the monitor you are working on. If a selection extends just past a monitor edge, it snaps back
-to the monitor when you release; if you really do span two monitors, the selection stays as
-drawn.
+shows the current width and height. The dragged corner snaps to monitor and visible window edges
+and centers with dashed cyan guides; hold `Alt` to bypass snapping. On a multi-monitor desktop,
+the overlay and toolbar stay on the monitor you are working on. If a selection extends just past
+a monitor edge, it snaps back to the monitor when you release; if you really do span two
+monitors, the selection stays as drawn.
 
 ### Editing
 
@@ -114,15 +117,18 @@ toolbar or press its letter, then draw inside the captured area.
 | Text | `T` | One line of text; `Enter` keeps it, `Esc` discards it |
 | Number | `N` | Numbered marker; each new one takes the next number |
 | Censor | `B` | Pixelates whatever sits underneath; hold `Shift` for a square |
+| Blur | `U` | Box-blurs whatever sits underneath; hold `Shift` for a square |
 
 Useful keys while drawing or editing:
 
 - `1` to `8` choose red, orange, yellow, green, blue, purple, white or black.
-- `[` and `]` make the stroke, text or number marker smaller or larger.
+- `[` and `]` or the mouse wheel change the stroke, text or number marker size.
 - `Tab` and `Shift+Tab` cycle through the tools.
 - `Ctrl+Z` undoes; `Ctrl+Shift+Z` or `Ctrl+Y` redoes.
-- Hold `Shift` to snap lines and arrows to 45° angles.
-- `Enter` or `Ctrl+C` copies the PNG, `Ctrl+S` saves it, and `Ctrl+P` pins it.
+- Hold `Shift` to snap lines and arrows to 45° angles. Layer `Shift` while dragging a capture-area handle to resize symmetrically around the center.
+- Drawing, moving and resizing annotations snaps to the capture-area midlines and other annotations' edges and centers; hold `Alt` to bypass it.
+- `G` starts the colour picker: move over the frozen screen to preview the hex/RGB value, then click to copy the hex to the clipboard and use that colour for new or selected annotations (`Esc` cancels).
+- `Enter` or `Ctrl+C` copies the PNG, `Ctrl+S` saves it, `Ctrl+P` pins it, and `Ctrl+O` opens the flattened image in an external app (`$SCREENGRAB_OPEN_CMD` if set, else `xdg-open`).
 - `Esc` closes the editor, or clears the selected annotation first.
 - `?` or `F1` shows the shortcut card. Right-click drops a draft stroke or cancels.
 
@@ -133,13 +139,16 @@ nudge the selection by one pixel, or ten with `Shift`.
 
 With nothing selected, the capture area shows blue handles of its own. Drag inside the area to
 move it, or drag a border handle to resize it; the image is cropped again from the original
-screen grab. Arrow keys move the area and `Alt` plus arrow keys resize its right and bottom
-edges. Annotations stay attached to the pixels they were drawn over, and undo covers area
-changes as well.
+screen grab and snapping guides line it up with monitor/window edges. Arrow keys move the area
+and `Alt` plus arrow keys resize its right and bottom edges. Annotations stay attached to the
+pixels they were drawn over, and undo covers area changes as well.
 
 **Pinned images.** Pinning opens a borderless window showing the PNG. Drag it with the left mouse
-button; right-click, middle-click, `Esc` or `Q` closes it. `screengrab pin FILE` works with PNG,
-JPEG, GIF, WebP, BMP, QOI and PPM files. With no file argument it pins the most recent save.
+button; right-click, middle-click, `Esc` or `Q` closes it. While a pin is focused, `C` copies the
+image, `S` saves a copy, `P` copies its source path, `+`/`-` or the mouse wheel zoom, and `0`
+resets zoom. `screengrab pin FILE` works with PNG, JPEG, GIF, WebP, BMP, QOI and PPM files. With no
+file argument it pins the most recent save. `screengrab history --pick [N]` opens a thumbnail grid
+of recent saves and pins the chosen one (arrows choose, `Enter`/click pins, `Esc` cancels).
 
 **Recording.** `screengrab record` shows the same region picker, then passes the rectangle to
 `ffmpeg -f x11grab`. Without `--duration` it records until `Ctrl+C`. GIF output is converted in a
@@ -197,13 +206,12 @@ holds the path used by bare `screengrab pin`, and `last-region` holds `x y w h` 
 
 - `src/main.blood`, `src/cli.blood`: entry point and argument parser.
 - `src/x11.blood`, `src/cairo.blood`, `src/gfx.blood`: FFI bindings and the Cairo `Canvas`.
-- `src/image_ops.blood`, `src/capture.blood`: bitmaps, PNG, pixelation, screen and window capture.
-- `src/annotations.blood`, `src/edit.blood`, `src/selection.blood`: tools, Select geometry, handles.
-- `src/overlay.blood`, `src/editor.blood`: region picker, editor, toolbar and help cards.
-- `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood`: windows, pins,
-  notifications and ffmpeg commands.
+- `src/image_ops.blood`, `src/blur.blood`, `src/capture.blood`: bitmaps, PNG, pixelation, blur, screen and window capture.
+- `src/annotations.blood`, `src/edit.blood`, `src/selection.blood`, `src/snap.blood`: tools, Select geometry, handles and magnetic snapping.
+- `src/overlay.blood`, `src/editor.blood`, `src/history_picker.blood`: region picker, editor, toolbar, help cards and history browser.
+- `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood`: windows, pins, notifications and ffmpeg commands.
 - `src/state.blood`, `src/icons.blood`, `src/icon_data.blood`: state, history and icons.
-- `src/tests.blood`, `src/tests_cli.blood`, `src/tests_editor.blood`, `src/tests_ffi.blood`, `src/tests_io.blood`: 78 tests. `make lint` reports 0 findings.
+- `src/tests*.blood`: 105 tests. `make lint` reports 0 findings.
 
 Xlib and Cairo are called directly from Blood; there is no C wrapper. `src/x11.blood` mirrors the
 few C structs it reads with `@repr(C)`. All drawing happens in software into an ARGB32 buffer:

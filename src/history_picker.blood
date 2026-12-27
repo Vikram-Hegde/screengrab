@@ -1,0 +1,227 @@
+/// Interactive capture-history picker: a full-screen grid of recent captures
+/// with thumbnails. Returns the chosen index into the supplied path list.
+namespace screengrab
+
+@derive(Copy, Eq)
+priv enum PickerDecision {
+    Pending
+    Chosen(u64)
+    Cancelled
+}
+
+priv struct HistoryCard {
+    label: str
+    image: Bitmap
+}
+
+priv const PICKER_COLS_MAX: u64 = 4
+priv const PICKER_MAX_ENTRIES: u64 = 12
+
+fn path_basename(path: str) -> str {
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' { slash = i.to_i64() }
+        i += 1u64
+    }
+    if slash < 0 { return path.clone() }
+    path[(slash + 1i64).to_u64()..path.len()].clone()
+}
+
+fn load_history_card(path: str) -> HistoryCard needs { std.sys.Fs } {
+    let label = path_basename(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    if bytes.len() == 0 {
+        return HistoryCard { label, image: Bitmap.new(0, 0) }
+    }
+    let full = try { Bitmap.decode(bytes)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Bitmap.new(0, 0),
+    }
+    let img = if full.w == 0u64 || full.h == 0u64 {
+        full
+    } else {
+        // Keep only a thumbnail-sized copy in memory; preserve aspect ratio.
+        let max_dim = 360u64
+        let m = if full.w > full.h { full.w } else { full.h }
+        if m <= max_dim {
+            full
+        } else {
+            let w = if full.w * max_dim / m < 1u64 { 1u64 } else { full.w * max_dim / m }
+            let h = if full.h * max_dim / m < 1u64 { 1u64 } else { full.h * max_dim / m }
+            full.scaled(w, h)
+        }
+    }
+    HistoryCard { label, image: img }
+}
+
+@derive(Copy)
+priv struct PickerLayout {
+    cols: u64
+    rows: u64
+    card_w: f64
+    card_h: f64
+    thumb_h: f64
+    gap: f64
+    ox: f64
+    oy: f64
+}
+
+fn picker_layout(n: u64, ui: Rect) -> PickerLayout {
+    let cols = if n < PICKER_COLS_MAX { if n < 1u64 { 1u64 } else { n } } else { PICKER_COLS_MAX }
+    let rows = (n + cols - 1u64) / cols
+    let gap = 16.0
+    let margin = 24.0
+    let avail_w = f64_max(ui.w.to_f64() - margin * 2.0, 120.0)
+    let avail_h = f64_max(ui.h.to_f64() - margin * 2.0 - 44.0, 120.0)
+    let by_w = (avail_w - gap * (cols - 1u64).to_f64()) / cols.to_f64()
+    let by_h = (avail_h - gap * (rows - 1u64).to_f64()) / rows.to_f64()
+    let card_w = f64_max(f64_min(by_w, 300.0), 60.0)
+    let card_h = f64_min(f64_max(by_h, 80.0), card_w * 0.72 + 40.0)
+    let thumb_h = f64_max(card_h - 38.0, 26.0)
+    let grid_w = card_w * cols.to_f64() + gap * (cols - 1u64).to_f64()
+    let grid_h = card_h * rows.to_f64() + gap * (rows - 1u64).to_f64()
+    let ox = ui.x.to_f64() + (ui.w.to_f64() - grid_w) / 2.0
+    let oy = ui.y.to_f64() + 54.0 + f64_max((ui.h.to_f64() - 54.0 - grid_h) / 2.0, 0.0)
+    PickerLayout { cols, rows, card_w, card_h, thumb_h, gap, ox, oy }
+}
+
+fn picker_card_rect(lay: PickerLayout, idx: u64) -> Rect {
+    let c = idx % lay.cols
+    let r = idx / lay.cols
+    let x = lay.ox + c.to_f64() * (lay.card_w + lay.gap)
+    let y = lay.oy + r.to_f64() * (lay.card_h + lay.gap)
+    Rect.new(x.round().to_i64(), y.round().to_i64(), lay.card_w.round().to_i64(), lay.card_h.round().to_i64())
+}
+
+fn picker_index_at(lay: PickerLayout, n: u64, x: i64, y: i64) -> Option<u64> {
+    for i in 0..n {
+        let r = picker_card_rect(lay, i)
+        if r.contains(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+fn draw_history_picker(mut c: Canvas, cards: Vec<HistoryCard>, selected: u64, lay: PickerLayout, ui: Rect) needs { Cr } {
+    c.fill_rect(0.0, 0.0, c.w.to_f64(), c.h.to_f64(), color_ink(), 0.95)
+    c.text_mid(ui.x.to_f64() + 24.0, ui.y.to_f64() + 28.0, 16.0, "Capture history", color_white(), 0.97, true)
+    c.text_mid(ui.x.to_f64() + 170.0, ui.y.to_f64() + 28.0, 11.5, "Arrows select · Enter pin · Esc cancel", color_white(), 0.55, false)
+    for i in 0..cards.len() {
+        let card = cards[i]
+        let r = picker_card_rect(lay, i)
+        let x = r.x.to_f64()
+        let y = r.y.to_f64()
+        let w = r.w.to_f64()
+        let h = r.h.to_f64()
+        let is_sel = i == selected
+        c.fill_round_rect(x, y + 3.0, w, h, 10.0, color_black(), 0.28)
+        c.fill_round_rect(x, y, w, h, 10.0, Rgba { r: 30, g: 32, b: 40, a: 255 }, 0.98)
+        if is_sel {
+            c.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, 2.0, color_blue(), 0.98)
+        } else {
+            c.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, 1.0, color_white(), 0.10)
+        }
+        let tx = x + 8.0
+        let ty = y + 8.0
+        let tw = w - 16.0
+        let th = lay.thumb_h - 8.0
+        c.fill_round_rect(tx, ty, tw, th, 6.0, color_black(), 0.30)
+        let img = card.image
+        if img.w > 0u64 && img.h > 0u64 {
+            let ir = img.w.to_f64() / img.h.to_f64()
+            let br = tw / f64_max(th, 1.0)
+            let dw: f64 = 0.0
+            let dh: f64 = 0.0
+            if ir > br {
+                dw = tw
+                dh = tw / ir
+            } else {
+                dh = th
+                dw = th * ir
+            }
+            let dx = tx + (tw - dw) / 2.0
+            let dy = ty + (th - dh) / 2.0
+            c.draw_bitmap_scaled(img, dx, dy, dw, dh, 1.0)
+        } else {
+            c.text_mid_centered(tx + tw / 2.0, ty + th / 2.0, 11.0, "Could not load", color_white(), 0.45, false)
+        }
+        let label = elide_middle(card.label, 34u64)
+        c.text_mid_centered(x + w / 2.0, y + h - 17.0, 11.0, label, color_white(), if is_sel { 0.96 } else { 0.72 }, is_sel)
+    }
+}
+
+/// Shows the history grid and blocks until the user picks a card or cancels.
+/// Returns an index into `paths`, or `None` when cancelled.
+pub fn pick_history(screen: Screen, paths: Vec<str>) -> Option<u64> needs { X11, Cr, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    let n = if paths.len() > PICKER_MAX_ENTRIES { PICKER_MAX_ENTRIES } else { paths.len() }
+    if n == 0u64 { return .None }
+    let cards: Vec<HistoryCard> = []
+    for i in 0..n {
+        cards.push(load_history_card(paths[i]))
+    }
+    let d = screen.d
+    let w = screen.w.to_u32()
+    let h = screen.h.to_u32()
+    let .Some(ws) = AppWindow.open(d, screen.root, 0, 0, w, h, KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK, XC_LEFT_PTR) else { return .None }
+    let _ = X11.grab_pointer(d, ws.win, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
+    let _ = X11.grab_keyboard(d, ws.win, 0, 1, 1, 0)
+    let _ = X11.set_input_focus(d, ws.win, 1, 0)
+    let _ = X11.flush(d)
+    let mons = monitors(d, screen.w.to_i64(), screen.h.to_i64())
+    let (px, py) = pointer_xy(d, screen.root)
+    let ui = monitor_at(mons, px, py)
+    let lay = picker_layout(n, ui)
+    let selected = 0u64
+    let decision = PickerDecision.Pending
+    let dirty = true
+    let ev = XEvent {}
+    while decision is .Pending {
+        while X11.pending(d) > 0 {
+            let _ = X11.next_event(d, mut ev)
+            let typ = ev_type(ev)
+            if typ == EVENT_KEY_PRESS {
+                let key = lookup_key(ev)
+                let k = key.keysym
+                if k == KEY_ESCAPE { decision = .Cancelled }
+                else if k == KEY_RETURN { decision = .Chosen(selected) }
+                else if k == KEY_LEFT { if selected % lay.cols > 0u64 { selected -= 1u64 }; dirty = true }
+                else if k == KEY_RIGHT { if selected + 1u64 < n { selected += 1u64 }; dirty = true }
+                else if k == KEY_UP { if selected >= lay.cols { selected -= lay.cols }; dirty = true }
+                else if k == KEY_DOWN { if selected + lay.cols < n { selected += lay.cols }; dirty = true }
+            } else if typ == EVENT_MOTION_NOTIFY {
+                let x = ev_x_root(ev)
+                let y = ev_y_root(ev)
+                match picker_index_at(lay, n, x, y) {
+                    .Some(i) => { if i != selected { selected = i; dirty = true } },
+                    .None => {},
+                }
+            } else if typ == EVENT_BUTTON_PRESS {
+                let btn = ev_button(ev)
+                if btn == BUTTON_RIGHT {
+                    decision = .Cancelled
+                } else if btn == BUTTON_LEFT {
+                    match picker_index_at(lay, n, ev_x_root(ev), ev_y_root(ev)) {
+                        .Some(i) => decision = .Chosen(i),
+                        .None => {},
+                    }
+                }
+            } else if typ == EVENT_EXPOSE {
+                dirty = true
+            }
+        }
+        if !(decision is .Pending) { break }
+        if dirty {
+            draw_history_picker(mut ws.canvas, cards, selected, lay, ui)
+            ws.present()
+            dirty = false
+        }
+        std.time.sleep(std.time.millis(4))
+    }
+    let _ = X11.ungrab_pointer(d, 0)
+    let _ = X11.ungrab_keyboard(d, 0)
+    let _ = X11.flush(d)
+    ws.close()
+    match decision {
+        .Chosen(i) => .Some(i),
+        _ => .None,
+    }
+}

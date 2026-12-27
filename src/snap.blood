@@ -1,0 +1,224 @@
+/// Magnetic snapping helpers for the selection overlay and editor: candidate
+/// alignment lines, edge/center snapping and the guides drawn for a match.
+namespace screengrab
+
+/// Default distance in pixels within which an edge snaps to a candidate line.
+pub const SNAP_THRESHOLD: f64 = 7.0;
+
+@derive(Copy, Eq)
+pub enum SnapAxis {
+    X
+    Y
+}
+
+@derive(Copy, Eq)
+pub enum SnapKind {
+    Monitor
+    Window
+    Region
+    Annotation
+}
+
+/// One candidate alignment coordinate on the X or Y axis.
+@derive(Copy)
+pub struct SnapLine {
+    pub axis: SnapAxis
+    pub pos: f64
+    pub kind: SnapKind
+}
+
+/// At most one active guide per axis.
+@derive(Copy)
+pub struct SnapGuides {
+    pub x: Option<SnapLine> = .None
+    pub y: Option<SnapLine> = .None
+}
+
+pub fn SnapGuides.none() -> SnapGuides {
+    SnapGuides { x: .None, y: .None }
+}
+
+pub fn SnapLine.same(a: SnapLine, b: SnapLine) -> bool {
+    a.axis == b.axis && a.kind == b.kind && (a.pos - b.pos).abs() < 0.000001
+}
+
+fn same_opt_line(a: Option<SnapLine>, b: Option<SnapLine>) -> bool {
+    match a {
+        .Some(al) => match b {
+            .Some(bl) => SnapLine.same(al, bl),
+            .None => false,
+        },
+        .None => b is .None,
+    }
+}
+
+pub fn SnapGuides.same(a: SnapGuides, b: SnapGuides) -> bool {
+    same_opt_line(a.x, b.x) && same_opt_line(a.y, b.y)
+}
+
+/// Translates guides by `(dx, dy)`, e.g. from region-local annotation
+/// coordinates into root/screen coordinates.
+pub fn SnapGuides.shifted(g: SnapGuides, dx: f64, dy: f64) -> SnapGuides {
+    let sx: Option<SnapLine> = match g.x {
+        .Some(l) => .Some(SnapLine { axis: .X, pos: l.pos + dx, kind: l.kind }),
+        .None => .None,
+    }
+    let sy: Option<SnapLine> = match g.y {
+        .Some(l) => .Some(SnapLine { axis: .Y, pos: l.pos + dy, kind: l.kind }),
+        .None => .None,
+    }
+    SnapGuides { x: sx, y: sy }
+}
+
+/// Appends left/center/right and top/middle/bottom lines for a floating box.
+pub fn append_box_lines(mut out: Vec<SnapLine>, x: f64, y: f64, w: f64, h: f64, kind: SnapKind) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let cx = x + w / 2.0
+    let cy = y + h / 2.0
+    out.push(SnapLine { axis: .X, pos: x, kind })
+    out.push(SnapLine { axis: .X, pos: cx, kind })
+    out.push(SnapLine { axis: .X, pos: x + w, kind })
+    out.push(SnapLine { axis: .Y, pos: y, kind })
+    out.push(SnapLine { axis: .Y, pos: cy, kind })
+    out.push(SnapLine { axis: .Y, pos: y + h, kind })
+}
+
+pub fn append_rect_lines(mut out: Vec<SnapLine>, r: Rect, kind: SnapKind) {
+    if r.is_empty() { return }
+    append_box_lines(mut out, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64(), kind)
+}
+
+pub fn append_fbox_lines(mut out: Vec<SnapLine>, b: FBox, kind: SnapKind) {
+    append_box_lines(mut out, b.x, b.y, b.w, b.h, kind)
+}
+
+/// Result of snapping one coordinate.
+@derive(Copy)
+pub struct SnapHit {
+    pub value: f64
+    pub line: Option<SnapLine>
+}
+
+/// Snaps `value` to the nearest candidate line on `axis` within `threshold`.
+pub fn snap_axis(value: f64, lines: Vec<SnapLine>, axis: SnapAxis, threshold: f64) -> SnapHit {
+    let best: Option<SnapLine> = .None
+    let best_d = threshold + 1.0
+    for l in lines {
+        if l.axis == axis {
+            let d = (value - l.pos).abs()
+            if d <= threshold && d < best_d {
+                best = .Some(l)
+                best_d = d
+            }
+        }
+    }
+    match best {
+        .Some(l) => SnapHit { value: l.pos, line: .Some(l) },
+        .None => SnapHit { value, line: .None },
+    }
+}
+
+/// Result of snapping a free point (drawing a selection or draft shape).
+@derive(Copy)
+pub struct SnapPointResult {
+    pub x: f64
+    pub y: f64
+    pub guides: SnapGuides
+}
+
+pub fn snap_point(x: f64, y: f64, lines: Vec<SnapLine>, threshold: f64, enabled: bool) -> SnapPointResult {
+    if !enabled {
+        return SnapPointResult { x, y, guides: SnapGuides.none() }
+    }
+    let hx = snap_axis(x, lines, .X, threshold)
+    let hy = snap_axis(y, lines, .Y, threshold)
+    SnapPointResult {
+        x: hx.value,
+        y: hy.value,
+        guides: SnapGuides { x: hx.line, y: hy.line },
+    }
+}
+
+/// Result of snapping a box translation.
+@derive(Copy)
+pub struct SnapMove {
+    pub dx: f64
+    pub dy: f64
+    pub guides: SnapGuides
+}
+
+fn nearest_delta(anchors: [f64; 3], lines: Vec<SnapLine>, axis: SnapAxis, threshold: f64) -> SnapHit {
+    let best: Option<SnapLine> = .None
+    let best_delta = 0.0
+    let best_d = threshold + 1.0
+    for anchor in anchors {
+        for l in lines {
+            if l.axis == axis {
+                let delta = l.pos - anchor
+                let ad = delta.abs()
+                if ad <= threshold && ad < best_d {
+                    best = .Some(l)
+                    best_delta = delta
+                    best_d = ad
+                }
+            }
+        }
+    }
+    SnapHit { value: best_delta, line: best }
+}
+
+/// Snaps a moving box to nearby candidate lines by adjusting its translation
+/// `(dx, dy)`. Its left/center/right and top/middle/bottom edges are tested.
+pub fn snap_translate(box: FBox, dx: f64, dy: f64, lines: Vec<SnapLine>, threshold: f64, enabled: bool) -> SnapMove {
+    if !enabled {
+        return SnapMove { dx, dy, guides: SnapGuides.none() }
+    }
+    let x1 = box.x + dx
+    let x2 = x1 + box.w
+    let y1 = box.y + dy
+    let y2 = y1 + box.h
+    let hx = nearest_delta([x1, x1 + box.w / 2.0, x2], lines, .X, threshold)
+    let hy = nearest_delta([y1, y1 + box.h / 2.0, y2], lines, .Y, threshold)
+    SnapMove {
+        dx: dx + hx.value,
+        dy: dy + hy.value,
+        guides: SnapGuides { x: hx.line, y: hy.line },
+    }
+}
+
+fn line_hits_x(l: SnapLine, x1: f64, x2: f64) -> bool {
+    let cx = x1 + (x2 - x1) / 2.0
+    (l.pos - x1).abs() < 0.01 || (l.pos - x2).abs() < 0.01 || (l.pos - cx).abs() < 0.01
+}
+
+fn line_hits_y(l: SnapLine, y1: f64, y2: f64) -> bool {
+    let cy = y1 + (y2 - y1) / 2.0
+    (l.pos - y1).abs() < 0.01 || (l.pos - y2).abs() < 0.01 || (l.pos - cy).abs() < 0.01
+}
+
+/// Drops guides that do not actually touch any edge or center of `box` (for
+/// example after bounds clamping or minimum-size enforcement moved it back).
+pub fn SnapGuides.matching_box(g: SnapGuides, box: FBox) -> SnapGuides {
+    let x: Option<SnapLine> = match g.x {
+        .Some(l) => if line_hits_x(l, box.x, box.x + box.w) { .Some(l) } else { .None },
+        .None => .None,
+    }
+    let y: Option<SnapLine> = match g.y {
+        .Some(l) => if line_hits_y(l, box.y, box.y + box.h) { .Some(l) } else { .None },
+        .None => .None,
+    }
+    SnapGuides { x, y }
+}
+
+/// Drops guides that do not pass through the given point.
+pub fn SnapGuides.matching_point(g: SnapGuides, x: f64, y: f64) -> SnapGuides {
+    let gx: Option<SnapLine> = match g.x {
+        .Some(l) => if (l.pos - x).abs() < 0.01 { .Some(l) } else { .None },
+        .None => .None,
+    }
+    let gy: Option<SnapLine> = match g.y {
+        .Some(l) => if (l.pos - y).abs() < 0.01 { .Some(l) } else { .None },
+        .None => .None,
+    }
+    SnapGuides { x: gx, y: gy }
+}

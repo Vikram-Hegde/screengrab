@@ -28,6 +28,8 @@ pub struct Options {
     pub duration: u64 = 0
     pub gif: bool = false
     pub history_n: u64 = 10
+    pub history_pick: bool = false
+    pub print_geometry: bool = false
     pub file: str = ""
     pub error: str = ""
     pub only_positional: bool = false
@@ -50,7 +52,7 @@ USAGE
   screengrab last [options]       Recapture the last selected region
   screengrab record [options]     Record a selected region (ffmpeg x11grab)
   screengrab pin [FILE]           Pin an image on screen (defaults to the latest save)
-  screengrab history [N]          Show the last N saved captures (default 10)
+  screengrab history [N] [--pick] Show the last N saved captures (default 10) or pick one to pin
   screengrab help | version
 
 CAPTURE OPTIONS
@@ -63,6 +65,7 @@ CAPTURE OPTIONS
                                  status and errors go to stderr so pipelines stay clean
       --region X,Y,W,H           Skip selection and use this rectangle
       --no-notify                Do not show a desktop notification after save/copy/record
+      --print-geometry           Print the chosen WxH+X+Y geometry (stderr with --stdout)
       --gif                      record: animated GIF instead of MP4 (needs --duration)
       --fps N                    record: frame rate, 1-60 (default 30)
       --duration N               record: seconds to record (default: until Ctrl+C)
@@ -73,6 +76,7 @@ SELECTION OVERLAY
   Tab                          Toggle area / window mode
   F                            Capture the whole screen immediately
   ?  or  F1                    Selection shortcut help card
+  Alt while dragging           Disable snapping to window/monitor edges
   Esc / right-click            Cancel
   The capture area can be moved and resized afterwards in the editor's Select tool (V).
 
@@ -80,19 +84,23 @@ EDITOR SHORTCUTS
   Enter / Ctrl+C / C             Copy to clipboard and close
   Ctrl+S / S                     Save PNG and close
   Ctrl+P                         Pin on screen and close
+  Ctrl+O                         Open capture in external app (xdg-open/$$SCREENGRAB_OPEN_CMD)
   Esc                            Deselect annotation, else cancel editor
   ?  /  F1                      Shortcut help card
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y Undo / Redo (annotations and capture-area changes)
-  A Arrow  L Line  R Rect  O Ellipse  P Pencil  M Marker  T Text  N Number  B Censor
+  A Arrow  L Line  R Rect  O Ellipse  P Pencil  M Marker  T Text  N Number  B Censor  U Blur
   V Select                       Click an annotation's drawn shape to select it; drag to move; handles resize
                                  Del / Backspace deletes it; 1-8 / [ ] restyle it
                                  Drag empty space inside the area → move the capture area
-                                 Drag blue border handles → resize the capture area
+                                 Drag blue border handles → resize the capture area (Shift: symmetric)
                                  Arrows: move selection, or area when nothing is selected (Shift: 10 px)
                                  Alt+Arrows: resize area edge when nothing is selected (Shift: 10 px)
   Tab / Shift+Tab                Next / previous tool
   [ / ]  stroke or text size     1-8  colour
+  G                              Colour picker: sample a pixel, copy hex, set active colour
+  Mouse wheel                    Change stroke/text/marker size preset
   Shift while dragging           Square / circle / 45 degree line snap
+  Alt while dragging             Disable magnetic edge/guide snapping
   Right-click                    Drop draft (or cancel when idle)
   Typing: Enter commits, Esc discards, Backspace deletes a character
 
@@ -177,6 +185,7 @@ fn validate_options(o: Options) -> str {
         if o.copy { return "option --copy is not valid with record" }
         if o.pin { return "option --pin is not valid with record" }
         if o.stdout_png { return "option --stdout is not valid with record" }
+        if o.print_geometry { return "option --print-geometry is not valid with record" }
     } else if !is_capture_cmd(o.cmd) {
         if o.gif { return "option --gif is not valid with $name" }
         if o.fps_set { return "option --fps is not valid with $name" }
@@ -184,6 +193,10 @@ fn validate_options(o: Options) -> str {
         if o.stdout_png { return "option --stdout is not valid with $name" }
         if o.copy { return "option --copy is not valid with $name" }
         if o.pin { return "option --pin is not valid with $name" }
+        if o.print_geometry { return "option --print-geometry is not valid with $name" }
+    }
+    if o.history_pick && !(o.cmd is .History) {
+        return "option --pick is only valid with history"
     }
     if !o.no_edit && o.copy { return "option --copy requires --no-edit" }
     if !o.no_edit && o.pin { return "option --pin requires --no-edit" }
@@ -220,6 +233,10 @@ pub fn parse_args(args: Vec<str>) -> Options {
                 opts.no_edit = true
             } else if a == "--no-notify" {
                 opts.no_notify = true
+            } else if a == "--pick" {
+                opts.history_pick = true
+            } else if a == "--print-geometry" {
+                opts.print_geometry = true
             } else if a == "-c" || a == "--copy" {
                 opts.copy = true
             } else if a == "-p" || a == "--pin" {

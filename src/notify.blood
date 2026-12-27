@@ -8,6 +8,12 @@ pub const TOAST_H: u32 = 76
 /// How long the card stays visible (milliseconds).
 pub const TOAST_MS: u64 = 1700
 
+@derive(Copy, Eq)
+priv enum ToastState {
+    Showing
+    Dismissed
+}
+
 /// Shortens `s` to at most `max_chars` bytes, keeping the start and end with an
 /// ellipsis in the middle. Respects UTF-8 boundaries.
 pub fn elide_middle(s: str, max_chars: u64) -> str {
@@ -85,19 +91,19 @@ pub fn show_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, de
     let started = std.time.wall_ns()
     let deadline = started + (TOAST_MS.to_i64() * 1_000_000i64)
     let ev = XEvent {}
-    let open = true
+    let state = ToastState.Showing
     let dirty = false
-    while open && std.time.wall_ns() < deadline {
+    while state is .Showing && std.time.wall_ns() < deadline {
         while X11.pending(d) > 0 {
             let _ = X11.next_event(d, mut ev)
             let typ = ev_type(ev)
             if typ == EVENT_BUTTON_PRESS {
-                open = false
+                state = .Dismissed
             } else if typ == EVENT_EXPOSE {
                 dirty = true
             }
         }
-        if !open { break }
+        if state is .Dismissed { break }
         if dirty {
             paint_toast(mut ws.canvas, ok, title, short_detail)
             ws.present()

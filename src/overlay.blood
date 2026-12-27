@@ -16,20 +16,54 @@ pub struct SelectOutcome {
     pub shot: Bitmap
 }
 
+/// Pointer interaction state of the selection overlay: browsing windows while
+/// idle, or dragging an area selection from a pressed anchor.
+@derive(Copy)
+priv enum SelectState {
+    Browsing { hover: Option<Rect> }
+    Dragging { press_x: i64, press_y: i64, snap_x: i64, snap_y: i64, guides: SnapGuides }
+}
+
+@derive(Copy, Eq)
+priv enum SelectHelp {
+    Closed
+    Open
+}
+
+/// Terminal outcome of the selection overlay.
+@derive(Copy, Eq)
+priv enum SelectDecision {
+    Pending
+    Chosen(Rect)
+    Cancelled
+}
+
 /// Everything the renderer needs to draw one overlay frame.
 @derive(Copy)
 priv struct SelectView {
     cur_x: i64
     cur_y: i64
-    press_x: i64
-    press_y: i64
-    dragging: bool
-    hover: Option<Rect>
+    state: SelectState
     mode: SelectMode
-    help: bool
+    help: SelectHelp
     /// Monitor under the pointer when the overlay opened: hints and the help
     /// card are drawn there rather than centred on the whole X root.
     ui: Rect
+}
+
+/// State of the pre-capture countdown card.
+@derive(Copy, Eq)
+priv enum CountdownState {
+    Running { remaining: u64 }
+    Finished
+    Cancelled
+}
+
+fn countdown_running(s: CountdownState) -> bool {
+    match s {
+        .Running { .. } => true,
+        _ => false,
+    }
 }
 
 fn badge(mut c: Canvas, cx: f64, top: f64, text: str) needs { Cr } {
@@ -107,7 +141,7 @@ fn draw_select_help(mut c: Canvas, wf: f64, hf: f64, ui: Rect) needs { Cr } {
     c.text(28.0, 42.0, 19.0, "Selection shortcuts", color_white(), 0.97, true)
     let kx = 32.0
     help_head_s(mut c, kx, 76.0, "Mouse")
-    help_row_s(mut c, kx, 100.0, "Drag", "Select an area, release to open the editor")
+    help_row_s(mut c, kx, 100.0, "Drag", "Select an area · snaps to edges (Alt bypass)")
     help_row_s(mut c, kx, 123.0, "Click a window", "Capture that window right away")
     help_row_s(mut c, kx, 146.0, "Hover a window", "Highlight it (Enter captures it)")
     help_head_s(mut c, kx, 180.0, "Keyboard")
@@ -135,46 +169,54 @@ fn render_select(
     c.draw_bitmap(shot, 0.0, 0.0, 1.0)
     c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.56)
 
-    if !v.dragging {
-        c.line(v.cur_x.to_f64(), 0.0, v.cur_x.to_f64(), hf, 1.0, color_white(), 0.20)
-        c.line(0.0, v.cur_y.to_f64(), wf, v.cur_y.to_f64(), 1.0, color_white(), 0.20)
-        match v.hover {
-            .Some(hr) => {
-                if !hr.is_empty() {
-                    let fill_a = if v.mode is .Window { 0.12 } else { 0.05 }
-                    c.fill_round_rect(hr.x.to_f64(), hr.y.to_f64(), hr.w.to_f64(), hr.h.to_f64(), 4.0, color_blue(), fill_a)
-                    c.stroke_round_rect(hr.x.to_f64() + 0.75, hr.y.to_f64() + 0.75, hr.w.to_f64() - 1.5, hr.h.to_f64() - 1.5, 4.0, 2.0, color_blue(), if v.mode is .Window { 0.98 } else { 0.62 })
-                    badge(mut c, hr.x.to_f64() + hr.w.to_f64() / 2.0, hr.y.to_f64() - 34.0, size_label(hr))
-                }
-            },
-            .None => {}
-        }
-    }
-
-    // Selection being dragged.
-    if v.dragging {
-        let sel = Rect.from_points(v.press_x, v.press_y, v.cur_x, v.cur_y).intersect(full)
-        if !sel.is_empty() {
-            c.draw_bitmap_region(shot, sel, sel.x.to_f64(), sel.y.to_f64(), 1.0)
-            let x = sel.x.to_f64()
-            let y = sel.y.to_f64()
-            let sw = sel.w.to_f64()
-            let sh = sel.h.to_f64()
-            c.stroke_rect(x - 0.5, y - 0.5, sw + 1.0, sh + 1.0, 1.5, color_blue(), 0.95)
-            c.stroke_rect(x + 0.75, y + 0.75, sw - 1.5, sh - 1.5, 1.5, color_white(), 0.95)
-            let hs = 5.0
-            let corners: [Point; 4] = [
-                Point { x, y },
-                Point { x: x + sw, y },
-                Point { x, y: y + sh },
-                Point { x: x + sw, y: y + sh },
-            ]
-            for p in corners {
-                c.fill_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, color_white(), 1.0)
-                c.stroke_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, 1.5, color_blue(), 1.0)
+    match v.state {
+        .Browsing { hover } => {
+            c.line(v.cur_x.to_f64(), 0.0, v.cur_x.to_f64(), hf, 1.0, color_white(), 0.20)
+            c.line(0.0, v.cur_y.to_f64(), wf, v.cur_y.to_f64(), 1.0, color_white(), 0.20)
+            match hover {
+                .Some(hr) => {
+                    if !hr.is_empty() {
+                        let fill_a = if v.mode is .Window { 0.12 } else { 0.05 }
+                        c.fill_round_rect(hr.x.to_f64(), hr.y.to_f64(), hr.w.to_f64(), hr.h.to_f64(), 4.0, color_blue(), fill_a)
+                        c.stroke_round_rect(hr.x.to_f64() + 0.75, hr.y.to_f64() + 0.75, hr.w.to_f64() - 1.5, hr.h.to_f64() - 1.5, 4.0, 2.0, color_blue(), if v.mode is .Window { 0.98 } else { 0.62 })
+                        badge(mut c, hr.x.to_f64() + hr.w.to_f64() / 2.0, hr.y.to_f64() - 34.0, size_label(hr))
+                    }
+                },
+                .None => {}
             }
-            badge(mut c, x + sw / 2.0, y - 34.0, size_label(sel))
-        }
+        },
+        .Dragging { press_x, press_y, snap_x, snap_y, guides } => {
+            let sel = Rect.from_points(press_x, press_y, snap_x, snap_y).intersect(full)
+            if !sel.is_empty() {
+                c.draw_bitmap_region(shot, sel, sel.x.to_f64(), sel.y.to_f64(), 1.0)
+                match guides.x {
+                    .Some(g) => c.guide_line(g.pos, 0.0, g.pos, hf),
+                    .None => {},
+                }
+                match guides.y {
+                    .Some(g) => c.guide_line(0.0, g.pos, wf, g.pos),
+                    .None => {},
+                }
+                let x = sel.x.to_f64()
+                let y = sel.y.to_f64()
+                let sw = sel.w.to_f64()
+                let sh = sel.h.to_f64()
+                c.stroke_rect(x - 0.5, y - 0.5, sw + 1.0, sh + 1.0, 1.5, color_blue(), 0.95)
+                c.stroke_rect(x + 0.75, y + 0.75, sw - 1.5, sh - 1.5, 1.5, color_white(), 0.95)
+                let hs = 5.0
+                let corners: [Point; 4] = [
+                    Point { x, y },
+                    Point { x: x + sw, y },
+                    Point { x, y: y + sh },
+                    Point { x: x + sw, y: y + sh },
+                ]
+                for p in corners {
+                    c.fill_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, color_white(), 1.0)
+                    c.stroke_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, 1.5, color_blue(), 1.0)
+                }
+                badge(mut c, x + sw / 2.0, y - 34.0, size_label(sel))
+            }
+        },
     }
 
     // Pixel loupe near the cursor.
@@ -208,7 +250,7 @@ fn render_select(
     }
 
     // Mode chip + hint, placed on the monitor that was active when opening.
-    if !v.help {
+    if v.help is .Closed {
         let hint = if v.mode is .Window { hint_window } else { hint_area }
         hint_pill(mut c, hint, v.ui)
         let chip = if v.mode is .Window { "Window" } else { "Area" }
@@ -224,7 +266,7 @@ fn render_select(
         c.text_mid_centered(cx + cw / 2.0, cy + 13.0, 11.0, chip, color_white(), 0.92, true)
     }
 
-    if v.help {
+    if v.help is .Open {
         draw_select_help(mut c, wf, hf, v.ui)
     }
 }
@@ -251,23 +293,22 @@ pub fn select_region(
 
     let wins = list_windows(d, screen.root)
     let mons = monitors(d, wf, hf)
+    let lines = screen_snap_lines(mons, wins, ws.win, screen.w, screen.h)
     let (ptr_x, ptr_y) = pointer_xy(d, screen.root)
     let ui = monitor_at(mons, ptr_x, ptr_y)
     let mode = initial_mode
     let cur_x = ptr_x
     let cur_y = ptr_y
-    let press_x: i64 = 0
-    let press_y: i64 = 0
-    let dragging = false
-    let hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
-    let show_help = false
-    let result: Option<Rect> = .None
-    let done = false
+    let state = SelectState.Browsing {
+        hover: pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons),
+    }
+    let help = SelectHelp.Closed
+    let decision = SelectDecision.Pending
     let dirty = true
     let ev = XEvent {}
     let full = Rect.new(0, 0, wf, hf)
 
-    while !done {
+    while decision is .Pending {
         while X11.pending(d) > 0 {
             let _ = X11.next_event(d, mut ev)
             let typ = ev_type(ev)
@@ -276,28 +317,36 @@ pub fn select_region(
                 let k = key.keysym
                 if k == 0x3fu64 || k == KEY_F1 {
                     // `?` / `F1` toggles the help card both ways, as it claims.
-                    show_help = !show_help
+                    help = if help is .Open { .Closed } else { .Open }
                     dirty = true
-                } else if show_help {
+                } else if help is .Open {
                     // Any other key dismisses the card without firing its action.
-                    show_help = false
+                    help = .Closed
                     dirty = true
                 } else if k == KEY_ESCAPE {
-                    done = true
+                    if decision is .Pending { decision = .Cancelled }
                 } else if k == KEY_TAB {
                     mode = if mode is .Window { .Area } else { .Window }
-                    hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                    match state {
+                        .Browsing { .. } => {
+                            state = .Browsing {
+                                hover: pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons),
+                            }
+                        },
+                        .Dragging { .. } => {},
+                    }
                     dirty = true
                 } else if k == 0x66u64 || k == 0x46u64 {
-                    result = .Some(full)
-                    done = true
+                    decision = .Chosen(full)
                 } else if k == KEY_RETURN {
-                    match hover {
-                        .Some(hr) => {
-                            result = .Some(hr)
-                            done = true
+                    match state {
+                        .Browsing { hover } => match hover {
+                            .Some(hr) => {
+                                decision = .Chosen(hr)
+                            },
+                            .None => {}
                         },
-                        .None => {}
+                        .Dragging { .. } => {},
                     }
                 }
             } else if typ == EVENT_BUTTON_PRESS {
@@ -306,69 +355,93 @@ pub fn select_region(
                 let y = ev_y_root(ev)
                 cur_x = x
                 cur_y = y
-                if show_help {
-                    show_help = false
+                if help is .Open {
+                    help = .Closed
                     dirty = true
                 } else if btn == BUTTON_RIGHT {
-                    done = true
+                    if decision is .Pending { decision = .Cancelled }
                 } else if btn == BUTTON_LEFT {
-                    dragging = true
-                    press_x = x
-                    press_y = y
-                    hover = .None
+                    state = .Dragging {
+                        press_x: x,
+                        press_y: y,
+                        snap_x: x,
+                        snap_y: y,
+                        guides: SnapGuides.none(),
+                    }
                     dirty = true
                 }
             } else if typ == EVENT_BUTTON_RELEASE {
-                if ev_button(ev) == BUTTON_LEFT && dragging {
-                    cur_x = ev_x_root(ev)
-                    cur_y = ev_y_root(ev)
-                    dragging = false
-                    let moved = i64_abs(cur_x - press_x) + i64_abs(cur_y - press_y)
-                    if moved >= 4 {
-                        let dragged = Rect.from_points(press_x, press_y, cur_x, cur_y).intersect(full)
-                        let r = snap_selection_to_monitors(dragged, mons)
-                        if r.w >= 4 && r.h >= 4 {
-                            result = .Some(r)
-                            done = true
-                        }
-                        dirty = true
-                    } else {
-                        // Plain click captures the window under the cursor immediately.
-                        match pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons) {
-                            .Some(r) => {
-                                result = .Some(r)
-                                done = true
-                            },
-                            .None => {
-                                hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                if ev_button(ev) == BUTTON_LEFT {
+                    match state {
+                        .Dragging { press_x, press_y, .. } => {
+                            cur_x = ev_x_root(ev)
+                            cur_y = ev_y_root(ev)
+                            let alt = (ev_state(ev) & MOD1_MASK) != 0u32
+                            let hit = snap_point(cur_x.to_f64(), cur_y.to_f64(), lines, SNAP_THRESHOLD, !alt)
+                            let snap_x = hit.x.round().to_i64()
+                            let snap_y = hit.y.round().to_i64()
+                            state = .Browsing { hover: .None }
+                            let moved = i64_abs(cur_x - press_x) + i64_abs(cur_y - press_y)
+                            if moved >= 4 {
+                                let dragged = Rect.from_points(press_x, press_y, snap_x, snap_y).intersect(full)
+                                let r = snap_selection_to_monitors(dragged, mons)
+                                if r.w >= 4 && r.h >= 4 {
+                                    decision = .Chosen(r)
+                                }
                                 dirty = true
-                            },
-                        }
+                            } else {
+                                // Plain click captures the window under the cursor immediately.
+                                match pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons) {
+                                    .Some(r) => {
+                                        decision = .Chosen(r)
+                                    },
+                                    .None => {
+                                        state = .Browsing {
+                                            hover: pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons),
+                                        }
+                                        dirty = true
+                                    },
+                                }
+                            }
+                        },
+                        .Browsing { .. } => {},
                     }
                 }
             } else if typ == EVENT_MOTION_NOTIFY {
                 cur_x = ev_x_root(ev)
                 cur_y = ev_y_root(ev)
-                if !dragging {
-                    hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                match state {
+                    .Dragging { press_x, press_y, .. } => {
+                        let alt = (ev_state(ev) & MOD1_MASK) != 0u32
+                        let hit = snap_point(cur_x.to_f64(), cur_y.to_f64(), lines, SNAP_THRESHOLD, !alt)
+                        state = .Dragging {
+                            press_x,
+                            press_y,
+                            snap_x: hit.x.round().to_i64(),
+                            snap_y: hit.y.round().to_i64(),
+                            guides: hit.guides,
+                        }
+                    },
+                    .Browsing { .. } => {
+                        state = .Browsing {
+                            hover: pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons),
+                        }
+                    },
                 }
                 dirty = true
             } else if typ == EVENT_EXPOSE {
                 dirty = true
             }
         }
-        if done { break }
+        if !(decision is .Pending) { break }
 
         if dirty {
             let view = SelectView {
                 cur_x,
                 cur_y,
-                press_x,
-                press_y,
-                dragging,
-                hover,
+                state,
                 mode,
-                help: show_help,
+                help,
                 ui,
             }
             render_select(mut ws.canvas, shot, view, hint_area, hint_window)
@@ -382,9 +455,9 @@ pub fn select_region(
     let _ = X11.ungrab_keyboard(d, 0)
     let _ = X11.flush(d)
     ws.close()
-    match result {
-        .Some(r) => .Some(SelectOutcome { area: r, shot }),
-        .None => .None,
+    match decision {
+        .Chosen(r) => .Some(SelectOutcome { area: r, shot }),
+        .Pending | .Cancelled => .None,
     }
 }
 
@@ -404,46 +477,58 @@ pub fn countdown(screen: Screen, seconds: u64) -> bool needs { X11, Cr, std.Unsa
     let _ = X11.raise_window(d, ws.win)
     let _ = X11.grab_keyboard(d, ws.win, 0, 1, 1, 0)
     let _ = X11.flush(d)
-    let remaining = seconds
-    let cancelled = false
+    let state = CountdownState.Running { remaining: seconds }
     let ev = XEvent {}
     let started = std.time.wall_ns()
     let dirty = true
-    while remaining > 0 {
+    while countdown_running(state) {
         while X11.pending(d) > 0 {
             let _ = X11.next_event(d, mut ev)
             let typ = ev_type(ev)
             if typ == EVENT_KEY_PRESS {
                 let key = lookup_key(ev)
                 if key.keysym == KEY_ESCAPE {
-                    cancelled = true
-                    remaining = 0
+                    state = .Cancelled
                 }
             } else if typ == EVENT_EXPOSE {
                 dirty = true
             }
         }
-        if cancelled { break }
+        if !countdown_running(state) { break }
         let now = std.time.wall_ns()
-        if now - started >= 1_000_000_000i64 * ((seconds - remaining + 1u64).to_i64()) {
-            remaining -= 1u64
-            dirty = true
+        match state {
+            .Running { remaining } => {
+                if now - started >= 1_000_000_000i64 * ((seconds - remaining + 1u64).to_i64()) {
+                    state = if remaining > 1u64 {
+                        .Running { remaining: remaining - 1u64 }
+                    } else {
+                        .Finished
+                    }
+                    dirty = true
+                }
+            },
+            _ => {},
         }
-        if dirty && remaining > 0 {
-            let wf = ws.canvas.w.to_f64()
-            let hf = ws.canvas.h.to_f64()
-            ws.canvas.clear(color_ink(), 1.0)
-            ws.canvas.stroke_round_rect(0.75, 0.75, wf - 1.5, hf - 1.5, 20.0, 1.5, color_white(), 0.16)
-            ws.canvas.text_mid_centered(wf / 2.0, 42.0, 13.0, "Capturing in", color_white(), 0.70, true)
-            ws.canvas.text_mid_centered(wf / 2.0, 122.0, 96.0, std.text.show(remaining), color_white(), 1.0, true)
-            ws.canvas.text_mid_centered(wf / 2.0, 204.0, 13.0, "Press Esc to cancel", color_white(), 0.66, false)
-            ws.present()
-            dirty = false
+        if dirty {
+            match state {
+                .Running { remaining } => {
+                    let wf = ws.canvas.w.to_f64()
+                    let hf = ws.canvas.h.to_f64()
+                    ws.canvas.clear(color_ink(), 1.0)
+                    ws.canvas.stroke_round_rect(0.75, 0.75, wf - 1.5, hf - 1.5, 20.0, 1.5, color_white(), 0.16)
+                    ws.canvas.text_mid_centered(wf / 2.0, 42.0, 13.0, "Capturing in", color_white(), 0.70, true)
+                    ws.canvas.text_mid_centered(wf / 2.0, 122.0, 96.0, std.text.show(remaining), color_white(), 1.0, true)
+                    ws.canvas.text_mid_centered(wf / 2.0, 204.0, 13.0, "Press Esc to cancel", color_white(), 0.66, false)
+                    ws.present()
+                    dirty = false
+                },
+                _ => {},
+            }
         }
         std.time.sleep(std.time.millis(8))
     }
     let _ = X11.ungrab_keyboard(d, 0)
     let _ = X11.flush(d)
     ws.close()
-    !cancelled
+    state is .Finished
 }

@@ -10,6 +10,8 @@ pub fn color_blue() -> Rgba { Rgba { r: 59, g: 130, b: 246, a: 255 } }
 pub fn color_white() -> Rgba { Rgba { r: 255, g: 255, b: 255, a: 255 } }
 pub fn color_black() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 255 } }
 pub fn color_ink() -> Rgba { Rgba { r: 22, g: 23, b: 28, a: 255 } }
+/// Snap alignment guide colour (bright cyan, distinct from selection blue).
+pub fn color_guide() -> Rgba { Rgba { r: 34, g: 211, b: 238, a: 255 } }
 
 /// A drawable ARGB32 buffer plus its Cairo context.
 pub struct Canvas {
@@ -139,6 +141,24 @@ pub fn Canvas.stroke_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, width: 
     set_color(c, col, alpha)
     Cr.set_line_width(c.cr, width)
     Cr.stroke(c.cr)
+}
+
+/// Dashed cyan guide line used while a selection or annotation is snapped.
+pub fn Canvas.guide_line(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64) needs { Cr } {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len = dx.hypot(dy)
+    if len < 0.5 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let dash = 6.0
+    let gap = 4.0
+    let at: f64 = 0.0
+    while at < len {
+        let end = f64_min(at + dash, len)
+        c.line(x1 + ux * at, y1 + uy * at, x1 + ux * end, y1 + uy * end, 1.1, color_guide(), 0.92)
+        at += dash + gap
+    }
 }
 
 pub fn Canvas.line(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
@@ -335,6 +355,27 @@ pub fn Canvas.draw_zoomed(mut c: Canvas, b: Bitmap, src: Rect, dx: f64, dy: f64,
     Cr.translate(c.cr, -src.x.to_f64(), -src.y.to_f64())
     Cr.set_source(c.cr, pat)
     Cr.paint(c.cr)
+    Cr.restore(c.cr)
+    Cr.pattern_destroy(pat)
+    Cr.surface_destroy(surf)
+}
+
+/// Paints bitmap `b` scaled into the destination box `(dx, dy, dw, dh)`.
+pub fn Canvas.draw_bitmap_scaled(mut c: Canvas, b: Bitmap, dx: f64, dy: f64, dw: f64, dh: f64, alpha: f64) needs { Cr } {
+    if b.w == 0 || b.h == 0 || dw <= 0.0 || dh <= 0.0 { return }
+    let surf = Cr.image_surface_for_data_ro(b.px.view_of(), FORMAT_ARGB32, b.w.to_i32(), b.h.to_i32(), (b.w * 4u64).to_i32())
+    let pat = Cr.pattern_create_for_surface(surf)
+    Cr.pattern_set_filter(pat, FILTER_GOOD)
+    Cr.pattern_set_extend(pat, EXTEND_NONE)
+    Cr.save(c.cr)
+    Cr.translate(c.cr, dx, dy)
+    Cr.scale(c.cr, dw / b.w.to_f64(), dh / b.h.to_f64())
+    Cr.set_source(c.cr, pat)
+    if alpha >= 0.999 {
+        Cr.paint(c.cr)
+    } else {
+        Cr.paint_with_alpha(c.cr, alpha)
+    }
     Cr.restore(c.cr)
     Cr.pattern_destroy(pat)
     Cr.surface_destroy(surf)

@@ -7,6 +7,7 @@ pub struct PinItem {
     pub image: Bitmap
     pub x: i32
     pub y: i32
+    pub path: str
 }
 
 /// Largest image edge a pin window accepts (the 2px border on each side must
@@ -27,33 +28,148 @@ pub fn pin_window_size(w: u64, h: u64) -> Option<(u32, u32)> {
     .Some((ww.to_u32(), hh.to_u32()))
 }
 
+/// Lifecycle of one pinned window: idle, being dragged, or closing.
+@derive(Copy, Eq)
+priv enum PinState {
+    Idle
+    Dragging { off_x: i32, off_y: i32 }
+    Closing
+}
+
+fn pin_dragging(s: PinState) -> bool {
+    match s {
+        .Dragging { .. } => true,
+        _ => false,
+    }
+}
+
+fn pin_closing(s: PinState) -> bool {
+    match s {
+        .Closing => true,
+        _ => false,
+    }
+}
+
+/// Enters [[PinState.Closing]], releasing the pointer grab if a drag held it.
+fn pin_request_close(d: Display, s: PinState) -> PinState needs { X11 } {
+    match s {
+        .Dragging { .. } => {
+            let _ = X11.ungrab_pointer(d, 0)
+            let _ = X11.flush(d)
+        },
+        _ => {},
+    }
+    .Closing
+}
+
+priv const PIN_ZOOM_MIN: u64 = 25
+priv const PIN_ZOOM_MAX: u64 = 300
+priv const PIN_ZOOM_STEP: u64 = 25
+
 priv struct PinWindow {
     app: AppWindow
     image: Bitmap
     x: i32
     y: i32
-    dragging: bool
-    off_x: i32
-    off_y: i32
-    closing: bool
+    state: PinState
+    zoom_percent: u64
+    source_path: str
+    status: Option<str>
+    status_until: i64
     dirty: bool
 }
 
-fn paint_pin(mut c: Canvas, image: Bitmap, dragging: bool) needs { Cr } {
+fn paint_pin(mut c: Canvas, image: Bitmap, dragging: bool, status: Option<str>) needs { Cr } {
     c.clear(color_ink(), 1.0)
-    c.draw_bitmap(image, 2.0, 2.0, 1.0)
     let pw = c.w.to_f64()
     let ph = c.h.to_f64()
+    c.draw_bitmap_scaled(image, 2.0, 2.0, pw - 4.0, ph - 4.0, 1.0)
     c.stroke_rect(0.5, 0.5, pw - 1.0, ph - 1.0, 1.0, color_white(), if dragging { 0.45 } else { 0.22 })
+    match status {
+        .Some(msg) => {
+            let label = elide_middle(msg, 64u64)
+            let tw = c.text_width(12.0, label, true)
+            let bw = f64_min(tw + 20.0, f64_max(pw - 8.0, 24.0))
+            let bx = (pw - bw) / 2.0
+            let by = f64_max(ph - 36.0, 4.0)
+            c.fill_round_rect(bx, by, bw, 26.0, 8.0, color_ink(), 0.94)
+            c.stroke_round_rect(bx + 0.5, by + 0.5, bw - 1.0, 25.0, 7.5, 1.0, color_accent(), 0.85)
+            c.text_mid_centered(bx + bw / 2.0, by + 13.0, 12.0, label, color_white(), 0.96, true)
+        },
+        .None => {},
+    }
 }
 
 fn render_pin(mut p: PinWindow) needs { Cr } {
-    paint_pin(mut p.app.canvas, p.image, p.dragging)
+    paint_pin(mut p.app.canvas, p.image, pin_dragging(p.state), p.status)
+}
+
+fn pin_notice(mut p: PinWindow, msg: str) needs { std.sys.Clock } {
+    p.status = .Some(msg.clone())
+    p.status_until = std.time.wall_ns() + 2_000_000_000i64
+    p.dirty = true
+}
+
+fn pin_window_mask() -> i64 {
+    KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK
+}
+
+fn pin_copy(mut p: PinWindow) needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let png = try { p.image.duplicate().encode_png()? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            pin_notice(mut p, "Could not encode image")
+            return
+        },
+    }
+    if copy_png(png) {
+        pin_notice(mut p, "Copied to clipboard")
+    } else {
+        pin_notice(mut p, "Copy failed")
+    }
+}
+
+fn pin_save(mut p: PinWindow) needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let png = try { p.image.duplicate().encode_png()? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            pin_notice(mut p, "Could not encode image")
+            return
+        },
+    }
+    let path = unique_path(state_path_join(default_save_dir(), default_file_name()))
+    let saved = try { save_png(path, png, p.image.w, p.image.h)? } catch {
+        std.sys.IoError { .. } => {
+            pin_notice(mut p, "Save failed")
+            return
+        },
+    }
+    pin_notice(mut p, "Saved $saved")
+}
+
+fn pin_set_zoom(mut p: PinWindow, screen: Screen, target: u64) needs { X11, Cr, std.sys.Clock } {
+    if pin_dragging(p.state) { return }
+    let z = if target < PIN_ZOOM_MIN { PIN_ZOOM_MIN } else if target > PIN_ZOOM_MAX { PIN_ZOOM_MAX } else { target }
+    if z == p.zoom_percent { return }
+    let sw = if p.image.w * z / 100u64 < 1u64 { 1u64 } else { p.image.w * z / 100u64 }
+    let sh = if p.image.h * z / 100u64 < 1u64 { 1u64 } else { p.image.h * z / 100u64 }
+    let .Some((ww, hh)) = pin_window_size(sw, sh) else {
+        pin_notice(mut p, "Too large to zoom")
+        return
+    }
+    let .Some(app) = AppWindow.open(screen.d, screen.root, p.x, p.y, ww, hh, pin_window_mask(), XC_FLEUR) else {
+        pin_notice(mut p, "Could not resize pin")
+        return
+    }
+    let _ = X11.raise_window(screen.d, app.win)
+    p.app.close()
+    p.app = app
+    p.zoom_percent = z
+    p.dirty = true
+    pin_notice(mut p, "Zoom ${z}%")
 }
 
 fn open_pin(screen: Screen, move item: PinItem) -> Option<PinWindow> needs { X11, Cr } {
     let .Some((ww, hh)) = pin_window_size(item.image.w, item.image.h) else { return .None }
-    let mask = KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK
+    let mask = pin_window_mask()
     let .Some(app) = AppWindow.open(screen.d, screen.root, item.x, item.y, ww, hh, mask, XC_FLEUR) else { return .None }
     let _ = X11.raise_window(screen.d, app.win)
     let p = PinWindow {
@@ -61,10 +177,11 @@ fn open_pin(screen: Screen, move item: PinItem) -> Option<PinWindow> needs { X11
         image: item.image,
         x: item.x,
         y: item.y,
-        dragging: false,
-        off_x: 0,
-        off_y: 0,
-        closing: false,
+        state: .Idle,
+        zoom_percent: 100u64,
+        source_path: item.path.clone(),
+        status: .None,
+        status_until: 0i64,
         dirty: true,
     }
     render_pin(mut p)
@@ -73,14 +190,14 @@ fn open_pin(screen: Screen, move item: PinItem) -> Option<PinWindow> needs { X11
 }
 
 /// Convenience wrapper for a single pinned image.
-pub fn run_one_pin(screen: Screen, move item: PinItem) -> u8 needs { X11, Cr, std.sys.Clock } {
+pub fn run_one_pin(screen: Screen, move item: PinItem) -> u8 needs { X11, Cr, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let items: Vec<PinItem> = []
     items.push(move item)
     run_pins(screen, move items)
 }
 
 /// Opens all pins and runs their event loop until the last one is closed.
-pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr, std.sys.Clock } {
+pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pins: Vec<PinWindow> = []
     for it in move items {
         match open_pin(screen, move it) {
@@ -108,9 +225,10 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
             if typ == EVENT_BUTTON_PRESS {
                 let btn = ev_button(ev)
                 if btn == BUTTON_LEFT {
-                    pins[i].dragging = true
-                    pins[i].off_x = ev_x_root(ev).to_i32() - pins[i].x
-                    pins[i].off_y = ev_y_root(ev).to_i32() - pins[i].y
+                    pins[i].state = .Dragging {
+                        off_x: ev_x_root(ev).to_i32() - pins[i].x,
+                        off_y: ev_y_root(ev).to_i32() - pins[i].y,
+                    }
                     pins[i].dirty = true
                     let _ = X11.raise_window(d, wid)
                     // Grab the pointer for the drag so motion and the release
@@ -118,28 +236,58 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
                     let _ = X11.grab_pointer(d, wid, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
                     let _ = X11.set_input_focus(d, wid, 1, 0)
                     let _ = X11.flush(d)
+                } else if btn == BUTTON_WHEEL_UP {
+                    pin_set_zoom(mut pins[i], screen, pins[i].zoom_percent + PIN_ZOOM_STEP)
+                } else if btn == BUTTON_WHEEL_DOWN {
+                    let down = if pins[i].zoom_percent > PIN_ZOOM_STEP { pins[i].zoom_percent - PIN_ZOOM_STEP } else { PIN_ZOOM_MIN }
+                    pin_set_zoom(mut pins[i], screen, down)
                 } else if btn == BUTTON_RIGHT || btn == BUTTON_MIDDLE {
-                    pins[i].closing = true
+                    pins[i].state = pin_request_close(d, pins[i].state)
                 }
             } else if typ == EVENT_BUTTON_RELEASE {
-                if ev_button(ev) == BUTTON_LEFT && pins[i].dragging {
-                    pins[i].dragging = false
+                if ev_button(ev) == BUTTON_LEFT && pin_dragging(pins[i].state) {
+                    pins[i].state = .Idle
                     pins[i].dirty = true
                     let _ = X11.ungrab_pointer(d, 0)
                     let _ = X11.flush(d)
                 }
             } else if typ == EVENT_MOTION_NOTIFY {
-                if pins[i].dragging {
-                    let nx = ev_x_root(ev).to_i32() - pins[i].off_x
-                    let ny = ev_y_root(ev).to_i32() - pins[i].off_y
-                    pins[i].x = nx
-                    pins[i].y = ny
-                    pins[i].app.reposition(nx, ny)
+                match pins[i].state {
+                    .Dragging { off_x, off_y } => {
+                        let nx = ev_x_root(ev).to_i32() - off_x
+                        let ny = ev_y_root(ev).to_i32() - off_y
+                        pins[i].x = nx
+                        pins[i].y = ny
+                        pins[i].app.reposition(nx, ny)
+                    },
+                    _ => {},
                 }
             } else if typ == EVENT_KEY_PRESS {
                 let key = lookup_key(ev)
-                if key.keysym == KEY_ESCAPE || key.keysym == 0x71u64 || key.keysym == 0x51u64 {
-                    pins[i].closing = true
+                let k = key.keysym
+                if k == KEY_ESCAPE || k == 0x71u64 || k == 0x51u64 {
+                    pins[i].state = pin_request_close(d, pins[i].state)
+                } else if k == 0x63u64 || k == 0x43u64 {
+                    pin_copy(mut pins[i])
+                } else if k == 0x73u64 || k == 0x53u64 {
+                    pin_save(mut pins[i])
+                } else if k == 0x70u64 || k == 0x50u64 {
+                    if pins[i].source_path.len() > 0 {
+                        if copy_text(pins[i].source_path) {
+                            pin_notice(mut pins[i], "Copied file path")
+                        } else {
+                            pin_notice(mut pins[i], "Copy path failed")
+                        }
+                    } else {
+                        pin_notice(mut pins[i], "No source file path")
+                    }
+                } else if k == 0x2bu64 || k == 0x3du64 {
+                    pin_set_zoom(mut pins[i], screen, pins[i].zoom_percent + PIN_ZOOM_STEP)
+                } else if k == 0x2du64 || k == 0x5fu64 {
+                    let down = if pins[i].zoom_percent > PIN_ZOOM_STEP { pins[i].zoom_percent - PIN_ZOOM_STEP } else { PIN_ZOOM_MIN }
+                    pin_set_zoom(mut pins[i], screen, down)
+                } else if k == 0x30u64 {
+                    pin_set_zoom(mut pins[i], screen, 100u64)
                 }
             } else if typ == EVENT_EXPOSE {
                 pins[i].dirty = true
@@ -148,7 +296,12 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
 
         // Present dirty pins, then reap closed windows.
         let k: u64 = 0
+        let now = std.time.wall_ns()
         while k < pins.len() {
+            if pins[k].status is .Some(_) && now >= pins[k].status_until {
+                pins[k].status = .None
+                pins[k].dirty = true
+            }
             if pins[k].dirty {
                 render_pin(mut pins[k])
                 pins[k].app.present()
@@ -160,15 +313,13 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
         let any_closing = false
         let n: u64 = 0
         while n < pins.len() {
-            if pins[n].closing { any_closing = true }
+            if pin_closing(pins[n].state) { any_closing = true }
             n += 1u64
         }
         if any_closing {
             let survivors: Vec<PinWindow> = Vec.with_capacity(pins.len())
             for p in move pins {
-                if p.closing {
-                    // A closing pin may still hold the drag grab.
-                    if p.dragging { let _ = X11.ungrab_pointer(d, 0) }
+                if pin_closing(p.state) {
                     p.app.close()
                 } else {
                     survivors.push(move p)
