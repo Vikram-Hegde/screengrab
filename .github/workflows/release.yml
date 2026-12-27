@@ -101,7 +101,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes=$(cat <<EOF
+          ## Install
+
+          ### Debian or Ubuntu
+
+          \`\`\`sh
+          sudo apt install ./screengrab_${version}_amd64.deb   # use _arm64 on arm64
+          \`\`\`
+
+          ### Tarball
+
+          \`\`\`sh
+          tar -xzf screengrab-${version}-linux-amd64.tar.gz
+          install -Dm755 screengrab-${version}-linux-amd64/screengrab ~/.local/bin/screengrab
+          \`\`\`
+
+          Check downloads with \`sha256sum -c SHA256SUMS\`. The binary needs X11, Xinerama and
+          Cairo, plus \`xclip\` for clipboard copy and \`ffmpeg\` for recording.
+          EOF
+          )
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "ScreenGrab ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            --title "ScreenGrab $version" \
+            --notes "$notes" \
+            --generate-notes \
+            --verify-tag
