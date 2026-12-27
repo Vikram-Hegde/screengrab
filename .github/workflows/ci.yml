@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLOOD_VERSION: 0.0.25
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libx11-6 libxinerama1 libcairo2
+
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/blood-install.sh \
+            https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, test and build
+        run: |
+          make check
+          make lint
+          make test
+          make build
+
+      - name: Build packages
+        run: make dist
+
+      - name: Smoke test the .deb
+        run: |
+          sudo dpkg -i dist/screengrab_*_amd64.deb
+          screengrab version
+          test -f /usr/share/applications/screengrab.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/screengrab.svg
+          test -f /usr/share/doc/screengrab/README.md
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: screengrab-linux-amd64
+          path: dist/*

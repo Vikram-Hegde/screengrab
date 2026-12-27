@@ -1,207 +1,239 @@
 # ScreenGrab
 
-A native, macshot-inspired screenshot, annotation and recording tool for Linux, written in
-[Blood](https://blood-lang.org). One small binary: Xlib and Cairo via direct FFI, PNG via Blood's
-pure `pkg/image`. Agent-facing usage skill: [`skills/screengrab/SKILL.md`](skills/screengrab/SKILL.md).
-Visual direction: [`DESIGN.md`](DESIGN.md).
+ScreenGrab takes screenshots on Linux, lets you mark them up in place, and can record a region
+to video or GIF. It is written in [Blood](https://blood-lang.org) and builds as one native
+binary that uses Xlib and Cairo directly.
 
-Freeze the screen, drag a region or click a window, annotate in place with a floating toolbar,
-then copy to the clipboard, save a PNG, pin it on screen, or record the region with ffmpeg.
+Drag out a region or click a window, and the editor opens over a frozen copy of the screen. Draw
+an arrow, circle a detail, hide a private line, then copy the image, save a PNG, pin it on screen,
+or press Escape to cancel.
 
 ![ScreenGrab editor](docs/demo-editor.png)
 
-| Selection overlay with pixel loupe | Flattened annotated output |
+| Selecting a region | Saved PNG with annotations |
 |---|---|
 | ![Selection overlay](docs/demo-selection.png) | ![Annotated output](docs/demo-output.png) |
 
-Shape-tied selection: handles sit on the shape itself (ellipse curve, line endpoints, freehand
-extremes, number radius, rect/text frames):
+When you click an annotation with the Select tool, its handles follow the shape itself. An
+ellipse has handles on its curve, a line has handles at its two ends, and a rectangle has handles
+on its frame:
 
 ![Shape-tied selection](docs/demo-shapes.png)
 
-## Features
+## Install
 
-**Capture**
-- Area, window, full-screen (`screengrab full`), last region (`screengrab last`), or fixed
-  `--region X,Y,W,H`.
-- Releasing the drag opens the editor immediately (no Enter needed). The overlay has a dimmed
-  desktop, live `W × H` badge, 6× pixel loupe, `Tab` window mode, `?`/`F1` shortcut card,
-  `Esc`/right-click cancel, and a `--delay N` countdown.
-- Multi-monitor aware (Xinerama): overlay hint, toolbar and `pin` use the active monitor;
-  maximized-window CSD shadow margins are trimmed; near-miss drags snap back to the covered
-  monitor.
-
-**Annotate**
-- 10 tools: Select, Arrow, Line, Rect, Ellipse, Pencil, Marker, Text, Number (auto-increment),
-  Censor (pixelate redaction).
-- Select (`V`) does shape-tied hit-testing and handles: drag to move, drag handles to resize,
-  `Delete`/`Backspace` to remove, arrows to nudge (`Shift` = 10 px), `1`–`8` / `[` `]` to restyle.
-- Edit the capture area too: drag inside to move, drag border handles to resize and re-crop from
-  the frozen screen, or use arrows / `Alt`+arrows when nothing is selected. Undo covers it.
-- 8-colour palette, 3 stroke/text sizes, Shift constraints (squares/circles, 45° lines), unlimited
-  undo/redo, contextual tool-name + keycap tip, graphite toolbar.
-
-**Output**
-- Copy PNG to clipboard (`Enter` / `C` / `Ctrl+C`), save (`Ctrl+S` / `S`), or pin (`Ctrl+P`).
-- Native freedesktop notifications on save/copy/record (`--no-notify` to skip), with an in-app
-  fallback card on bare X servers.
-- Recording to MP4 (H.264) or GIF via `ffmpeg -f x11grab` (`screengrab record`, `--fps`,
-  `--duration`, `--gif`).
-- History (`screengrab history`), scriptable headless modes (`--no-edit`, `--region`, `--stdout`,
-  `--copy`, `--pin`, `--save`).
-
-## Requirements
-
-| Purpose | Needs |
-|---|---|
-| Build | Blood 0.0.25, Clang 16+, Linux x86-64/arm64 |
-| Runtime | X11 display, `libX11.so.6`, `libXinerama.so.1`, `libcairo.so.2` |
-| Clipboard | `xclip` on `PATH` |
-| Recording | `ffmpeg` on `PATH` with `x11grab` and `libx264` |
-
-**Wayland:** ScreenGrab talks to X11 directly; on native Wayland it only sees XWayland clients.
-Use an X11/Xorg session (or Xvfb/Xephyr for testing) for full-screen capture.
-
-## Build and install
+Prebuilt files are attached to [GitHub releases](https://github.com/Vikram-Hegde/screengrab/releases):
+a `.deb` for Debian and Ubuntu on amd64 or arm64, and a `.tar.gz` with the binary, desktop entry,
+icon and docs. To install a downloaded package:
 
 ```sh
-make               # prepares vendor/lib and builds bin/screengrab
-make dev           # debug build with dbg() output: bin/screengrab-dev
-make test          # 43 tests
-make check && make lint
-make install       # ~/.local/bin/screengrab + desktop entry + icon (PREFIX=... to override)
+sudo apt install ./screengrab_0.1.0_amd64.deb
 ```
 
-`make` runs `scripts/setup-libs.sh`, which copies the system's versioned X11/Xinerama/Cairo
-libraries into `vendor/lib` as regular files (Blood rejects symlinks inside a package). Build-time
-packages on Debian/Ubuntu: `libx11-6 libxinerama1 libcairo2`. The installed binary loads the system
-libraries at runtime.
+The `.deb` depends on `libx11-6`, `libxinerama1` and `libcairo2`, and recommends `xclip` and
+`ffmpeg`.
 
-For a global hotkey, bind your desktop's custom shortcut to `screengrab area`
-(GNOME: Settings → Keyboard → Custom Shortcuts, e.g. `Super+Shift+X`; similar on KDE/Xfce).
-`make install` also adds a ScreenGrab application-menu entry.
+### From source
+
+You need Blood 0.0.25 and Clang 16 or newer, plus the X11, Xinerama and Cairo libraries. On
+Debian or Ubuntu the packages are `libx11-6`, `libxinerama1` and `libcairo2`. Clipboard copy
+needs `xclip`; recording needs `ffmpeg` built with `x11grab` and `libx264`.
+
+```sh
+make               # builds bin/screengrab
+make install       # installs to ~/.local/bin plus a desktop entry and icon
+make dist          # builds dist/screengrab_<version>_<arch>.deb, tarball and SHA256SUMS
+```
+
+`make` first copies the system X11, Xinerama and Cairo libraries into `vendor/lib`, because Blood
+does not follow symlinks inside a package. Set `PREFIX` if you want to install somewhere other
+than your home directory.
+
+To start a capture from the keyboard, bind `screengrab area` in your desktop settings. In GNOME
+that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE and Xfce have
+similar panels.
+
+Other make targets: `make test` runs the 43 tests, `make check` and `make lint` run the compiler
+checks and linter, and `make dev` builds a debug binary with `dbg()` output. Pushing a tag such as
+`v0.1.0` runs the release workflow, which tests both architectures, builds the `.deb` and tarball
+for amd64 and arm64, and attaches them with checksums to a GitHub release.
 
 ## Usage
 
 ```
-screengrab [area] [options]     Select a region or click a window, then annotate
-screengrab window [options]     Start in window-pick mode
-screengrab full [options]       Capture the whole screen at once
-screengrab last [options]       Recapture the last selected region
-screengrab record [options]     Record a selected region (ffmpeg x11grab)
-screengrab pin [FILE]           Pin an image on screen (defaults to the latest save)
-screengrab history [N]          Show the last N saved captures (default 10)
+screengrab [area] [options]     Pick a region or window, then open the editor
+screengrab window [options]     Start by picking a window
+screengrab full [options]       Capture the whole screen
+screengrab last [options]       Capture the previous region again
+screengrab record [options]     Record a region with ffmpeg
+screengrab pin [FILE]           Pin an image window (default: latest save)
+screengrab history [N]          List recent saves (default: 10)
 screengrab help | version
 ```
 
-| Option | Meaning |
+| Option | What it does |
 |---|---|
-| `-d, --delay SECONDS` | Countdown before freeze / recording starts (`Esc` cancels) |
-| `-s, --save PATH` | Save to `PATH` (explicit paths overwrite; default names never clobber) |
-| `-c, --copy` | With `--no-edit`: copy straight to clipboard |
-| `-p, --pin` | With `--no-edit`: pin the capture on screen |
-| `--no-notify` | Skip desktop notification |
-| `--no-edit` | Skip the editor and save/copy/pin immediately |
-| `--stdout` | With `--no-edit`: PNG bytes to stdout, status to stderr |
-| `--region X,Y,W,H` | Skip the overlay and capture this rectangle (clamped to screen) |
-| `--gif`, `--fps N`, `--duration N` | `record`: GIF output (requires duration), 1–60 fps, seconds |
+| `-d, --delay SECONDS` | Wait before freezing the screen or starting a recording (`Esc` cancels) |
+| `-s, --save PATH` | Save to `PATH`. Explicit paths overwrite; default names never do |
+| `-c, --copy` | With `--no-edit`, copy to the clipboard without opening the editor |
+| `-p, --pin` | With `--no-edit`, pin the capture without opening the editor |
+| `--no-edit` | Save, copy or pin straight away |
+| `--no-notify` | Skip the desktop notification |
+| `--stdout` | Write PNG bytes to stdout instead of opening the editor |
+| `--region X,Y,W,H` | Use this rectangle and skip region picking |
+| `--gif` | For `record`, write an animated GIF instead of MP4 (needs `--duration`) |
+| `--fps N` | For `record`, frames per second from 1 to 60 (default 30) |
+| `--duration N` | For `record`, stop after `N` seconds |
 
-### Selection overlay
+### Picking a region
 
-| Input | Action |
-|---|---|
-| Drag | Select an area; releasing opens the editor (or captures with `--no-edit`) |
-| Click / hover a window | Capture it immediately / highlight it, `Enter` captures |
-| `Tab` | Toggle area / window mode |
-| `F` | Capture the whole screen immediately |
-| `?` / `F1` | Toggle shortcut help card |
-| `Esc` / right-click | Cancel |
+Drag to mark an area. When you let go of the mouse, the editor opens straight away. Clicking a
+window captures that window at once; hovering highlights it and `Enter` captures it. `Tab`
+switches between area and window picking, `F` captures the whole screen, `?` or `F1` opens a card
+with all the shortcuts, and `Esc` or right-click cancels.
 
-### Editor shortcuts
+While you drag, a small loupe follows the pointer and magnifies the pixels under it, and a badge
+shows the current width and height. On a multi-monitor desktop, the overlay and toolbar stay on
+the monitor you are working on. If a selection extends just past a monitor edge, it snaps back
+to the monitor when you release; if you really do span two monitors, the selection stays as
+drawn.
 
-| Input | Action |
-|---|---|
-| `Enter` / `Ctrl+C` / `C` | Copy PNG to clipboard and close |
-| `Ctrl+S` / `S` | Save PNG and close |
-| `Ctrl+P` | Pin image on screen and close |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo |
-| `V` | Select tool: edit annotations or the capture area |
-| `A` `L` `R` `O` `P` `M` `T` `N` `B` | Arrow, Line, Rect, Ellipse, Pencil, Marker, Text, Number, Censor |
-| `Tab` / `Shift+Tab` | Next / previous tool |
-| `[` / `]` | Smaller / larger stroke, text size or number radius |
-| `1`–`8` | Red, orange, yellow, green, blue, purple, white, black |
-| Hold `Shift` | Square/circle for rect/ellipse/censor; 45° snap for line/arrow |
-| `Enter` / `Esc` while typing | Commit / discard text (`Backspace` deletes a UTF-8 char) |
-| `?` / `F1` | Toggle in-editor shortcut card (any key or click closes it) |
-| `Esc` | In Select: deselect first, then cancel. Right-click: drop draft, then cancel |
+### Editing
 
-Toolbar row 1: tools, undo/redo, **Copy**, **Save**, **Pin**. Row 2: colour swatches, size dots,
-contextual tip. The full reference is always available in-app via `?` / `F1`.
+The editor keeps the captured area bright and dims the rest of the screen. Pick a tool from the
+toolbar or press its letter, then draw inside the captured area.
 
-### Pinned windows
+| Tool | Key | What it draws |
+|---|---|---|
+| Select | `V` | Move, resize, restyle or delete an annotation, or edit the capture area |
+| Arrow | `A` | Arrow with a filled head |
+| Line | `L` | Straight line |
+| Rect | `R` | Rectangle; hold `Shift` for a square |
+| Ellipse | `O` | Ellipse; hold `Shift` for a circle |
+| Pencil | `P` | Freehand pencil stroke |
+| Marker | `M` | Thick translucent highlighter stroke |
+| Text | `T` | One line of text; `Enter` keeps it, `Esc` discards it |
+| Number | `N` | Numbered marker; each new one takes the next number |
+| Censor | `B` | Pixelates whatever sits underneath; hold `Shift` for a square |
 
-Pins are borderless override-redirect windows showing the PNG. Left-drag moves; right/middle-click,
-`Esc` or `Q` closes. `screengrab pin FILE` pins any common image format; with no argument it pins
-the latest save.
+Useful keys while drawing or editing:
 
-## Headless and scripting
+- `1` to `8` choose red, orange, yellow, green, blue, purple, white or black.
+- `[` and `]` make the stroke, text or number marker smaller or larger.
+- `Tab` and `Shift+Tab` cycle through the tools.
+- `Ctrl+Z` undoes; `Ctrl+Shift+Z` or `Ctrl+Y` redoes.
+- Hold `Shift` to snap lines and arrows to 45° angles.
+- `Enter` or `Ctrl+C` copies the PNG, `Ctrl+S` saves it, and `Ctrl+P` pins it.
+- `Esc` closes the editor, or clears the selected annotation first.
+- `?` or `F1` shows the shortcut card. Right-click drops a draft stroke or cancels.
 
-Use `--region` / `full` / `last` with `--no-edit` and `--save`, `--copy`, `--pin` or `--stdout` for
-fully non-interactive runs on a real or virtual X display. Exit codes: `0` success, `1` runtime
-failure, `2` usage/display error, `130` cancelled countdown. Under a bare virtual server:
+**Select tool and capture area.** Clicking an annotation with `V` selects its real outline
+instead of a box around it. Drag the shape to move it, drag a handle to resize it, press
+`Delete` or `Backspace` to remove it, and use `1` to `8` or `[` `]` to restyle it. Arrow keys
+nudge the selection by one pixel, or ten with `Shift`.
+
+With nothing selected, the capture area shows blue handles of its own. Drag inside the area to
+move it, or drag a border handle to resize it; the image is cropped again from the original
+screen grab. Arrow keys move the area and `Alt` plus arrow keys resize its right and bottom
+edges. Annotations stay attached to the pixels they were drawn over, and undo covers area
+changes as well.
+
+**Pinned images.** Pinning opens a borderless window showing the PNG. Drag it with the left mouse
+button; right-click, middle-click, `Esc` or `Q` closes it. `screengrab pin FILE` works with PNG,
+JPEG, GIF, WebP, BMP, QOI and PPM files. With no file argument it pins the most recent save.
+
+**Recording.** `screengrab record` shows the same region picker, then passes the rectangle to
+`ffmpeg -f x11grab`. Without `--duration` it records until `Ctrl+C`. GIF output is converted in a
+second pass and needs `--duration`.
+
+### Notifications
+
+Saving, copying and recording send a notification through the freedesktop notification service
+using `gdbus`, with `notify-send` as a fallback. Pass `--no-notify` to turn them off. If no
+notification service or helper is available, ScreenGrab shows a small card in the corner for a
+moment instead.
+
+## Scripts and headless use
+
+For scripts, combine `--region`, `full` or `last` with `--no-edit` and one or more of `--save`,
+`--copy`, `--pin` or `--stdout`. Nothing waits for a mouse or key press. These examples work
+against a normal X display or a virtual one:
 
 ```sh
 xvfb-run -a -s "-screen 0 1920x1080x24" \
   screengrab full --no-edit --stdout > screenshot.png
 
-# Copy a fixed rectangle to the clipboard
 screengrab area --no-edit --copy --region 0,0,800,600
 
-# Record without touching the overlay
 screengrab record --region 200,150,640,480 --fps 30 --duration 10 --save clip.mp4
 ```
 
-`--stdout` emits only PNG bytes on stdout so it pipes cleanly. The default timestamped filenames
-use `-2`, `-3`, … suffixes; `--save PATH` writes exactly there. No daemon is left behind. Under
-Xephyr, a drag release immediately yields the selection; the X server must be 32-bit BPP,
-24-bit depth TrueColor (16-bit and 30-bit layouts are rejected).
+`--stdout` writes only PNG bytes to stdout and sends status lines and errors to stderr, so it
+pipes cleanly. Default file names get `-2`, `-3` and so on rather than overwriting an older
+capture; an explicit `--save PATH` is written as given. Each command exits when its capture is
+done and leaves no daemon behind. Exit codes are `0` for success, `1` for a runtime failure, `2`
+for bad arguments or a missing display, and `130` when a countdown is cancelled.
+
+The X server must use a 32-bit BPP, 24-bit depth TrueColor visual. 16-bit and 30-bit layouts are
+rejected with an error. Under Xephyr, releasing a drag picks the region at once, which is how
+the test suite and demo images were made.
+
+**Wayland:** ScreenGrab talks to X11 directly. On a native Wayland session it only sees XWayland
+windows and cannot capture the whole desktop, so use an X11/Xorg session for full-screen
+captures.
 
 ## Files and environment
 
 | Variable | Purpose |
 |---|---|
 | `DISPLAY` | X11 display to use (required) |
-| `SCREENGRAB_DIR` | Default PNG output folder (overrides `~/Pictures/Screenshots`) |
-| `SCREENGRAB_VIDEO_DIR` | Default recording folder (overrides `~/Videos/Screenshots`) |
-| `XDG_STATE_HOME` | State root (default `~/.local/state/screengrab`) |
+| `SCREENGRAB_DIR` | Default folder for saved PNGs (overrides `~/Pictures/Screenshots`) |
+| `SCREENGRAB_VIDEO_DIR` | Default folder for recordings (overrides `~/Videos/Screenshots`) |
+| `XDG_STATE_HOME` | State root; the default is `~/.local/state/screengrab` |
 
-State files: `history.tsv` (saved captures), `last-capture` (path for bare `screengrab pin`),
-`last-region` (`x y w h` for `screengrab last`). Temporary clipboard PNGs live in
-`$XDG_RUNTIME_DIR` until `xclip` takes ownership.
+State is kept in `$XDG_STATE_HOME/screengrab`. `history.tsv` lists saved captures, `last-capture`
+holds the path used by bare `screengrab pin`, and `last-region` holds `x y w h` for
+`screengrab last`. Temporary clipboard PNGs go in `$XDG_RUNTIME_DIR` until `xclip` takes over.
 
-## How it works
+## Project layout
 
-| File | Role |
-|---|---|
-| `src/x11.blood`, `src/cairo.blood` | Direct `extern service` FFI bindings (Xlib + Xinerama, Cairo) |
-| `src/icons.blood`, `src/icon_data.blood` | Phosphor icon lookup and Cairo path fill; generated path opcodes (`scripts/gen_phosphor_icons.py`) |
-| `src/gfx.blood` | `Canvas`: ARGB32 buffer + Cairo context, shapes, gradients, text, bitmap blit/zoom |
-| `src/image_ops.blood`, `src/capture.blood` | `Rect`/`Rgba`/`Bitmap`, PNG via `pkg/image`, pixelation; root capture, window picking, monitor trim/snap |
-| `src/annotations.blood`, `src/edit.blood`, `src/selection.blood` | Annotation model/render/flatten, Shift constraints; Select-tool geometry; capture-area handle geometry |
-| `src/overlay.blood`, `src/editor.blood` | Selection overlay; editor state machine, toolbar layout/drawing, tools, undo/redo, help card |
-| `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood` | Override-redirect app/pin windows, notifications, ffmpeg commands |
-| `src/state.blood`, `src/cli.blood`, `src/main.blood` | Paths/history/clipboard, CLI parser, entry pipeline |
-| `src/tests.blood` | 43 tests; `make lint` reports 0 findings |
+- `src/main.blood` and `src/cli.blood`: entry point and argument parser.
+- `src/x11.blood` and `src/cairo.blood`: FFI declarations for Xlib, Xinerama and Cairo.
+- `src/gfx.blood`: the `Canvas` wrapper around a Cairo image surface.
+- `src/icons.blood` and `src/icon_data.blood`: Phosphor icons drawn as Cairo paths.
+- `src/image_ops.blood` and `src/capture.blood`: bitmaps, PNG encoding, pixelation, screen and
+  window capture.
+- `src/annotations.blood`, `src/edit.blood` and `src/selection.blood`: tool rendering, Select-tool
+  geometry and capture-area handles.
+- `src/overlay.blood` and `src/editor.blood`: the region picker, editor, toolbar and help cards.
+- `src/window.blood`, `src/pin.blood`, `src/notify.blood` and `src/record.blood`: windows,
+  notifications and ffmpeg commands.
+- `src/state.blood`: paths, history, naming and clipboard handoff.
+- `src/tests.blood`: 43 tests. `make lint` reports 0 findings.
 
-Design notes: no C shim (Xlib/Cairo structs mirrored with `@repr(C)` in Blood); software rendering
-everywhere: little-endian BGRX/ARGB32 flows from `XGetImage` → `Bitmap` → `Canvas` → `XPutImage`
-→ PNG; override-redirect windows need no window-manager cooperation and the overlay is mapped after
-the screen is grabbed, so it never appears in its own capture. Demo images are captured under
-Xephyr from the Field Notes desktop in `docs/demo-scene.html`.
+Xlib and Cairo are called directly from Blood; there is no C wrapper. `src/x11.blood` mirrors the
+few C structs it reads with `@repr(C)`. All drawing happens in software into an ARGB32 buffer:
+the same little-endian BGRA pixels move from `XGetImage` to `Bitmap`, `Canvas` and `XPutImage`,
+with a channel swap when a PNG is written or read. The overlay, editor and pins are
+override-redirect windows, so they need no window manager. The overlay is mapped only after the
+screen has been grabbed, which keeps it out of its own screenshot.
+
+Design notes are in [`DESIGN.md`](DESIGN.md). The demo desktop is
+[`docs/demo-scene.html`](docs/demo-scene.html), rendered at 1440×900 and captured under Xephyr.
+An agent-facing usage guide is in [`skills/screengrab/SKILL.md`](skills/screengrab/SKILL.md). The
+icons come from [Phosphor Icons](https://phosphoricons.com); `scripts/gen_phosphor_icons.py`
+regenerates `src/icon_data.blood` from the SVGs in `assets/phosphor/`.
 
 ## Limitations
 
-Inspired by [sw33tLie/macshot](https://github.com/sw33tLie/macshot). Not implemented: Wayland
-capture/portal, scroll capture, OCR/translation, QR/barcode detection, background filters,
-auto-redaction, uploads, video editing/audio/live HUD, multi-select/rotating annotations, rich
-text, a daemon or preferences UI. The text tool is single-line and uses Cairo's toy text API.
+Inspired by [sw33tLie/macshot](https://github.com/sw33tLie/macshot). ScreenGrab does not do native
+Wayland capture through a portal, scroll capture, OCR or translation, QR or barcode reading,
+background blur, automatic redaction, uploads, or video editing with trimming, zoom or audio.
+There is no live recording overlay, no multi-select or rotated annotations, no rich text, no
+background daemon and no settings window. Text entry is single-line and uses Cairo's toy text
+API.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE). The Phosphor icons are also MIT; their license is in
+`assets/phosphor/LICENSE`.

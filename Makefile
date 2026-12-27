@@ -4,7 +4,7 @@ DESTDIR ?=
 BIN := bin/screengrab
 SOURCES := $(wildcard src/*.blood) package.blood blood-lint.json
 
-.PHONY: all build dev deps test check lint install uninstall clean
+.PHONY: all build dev deps test check lint install uninstall clean deb dist
 
 all: build
 
@@ -36,5 +36,11 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/screengrab.desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/screengrab.svg
 
+deb: build
+	@./scripts/package.sh deb
+
+dist: build
+	@./scripts/package.sh all
+
 clean:
-	rm -rf bin
+	rm -rf bin dist

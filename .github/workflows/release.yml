@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: 0.0.25
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg libx11-6 libxinerama1 libcairo2
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/blood-install.sh \
+            https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, test and build
+        run: |
+          make check
+          make lint
+          make test
+          make build
+
+      - name: Verify version matches tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          built="$($PWD/bin/screengrab version | awk '{print $2}')"
+          pkg="$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood)"
+          echo "tag=$version binary=$built package.blood=$pkg"
+          test "$built" = "$version"
+          test "$pkg" = "$version"
+
+      - name: Build packages
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: make dist
+
+      - name: Smoke test the .deb
+        run: |
+          sudo dpkg -i dist/screengrab_*_${{ matrix.arch }}.deb
+          screengrab version
+          test -f /usr/share/applications/screengrab.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/screengrab.svg
+          test -f /usr/share/doc/screengrab/README.md
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        run: |
+          cd dist
+          sha256sum *.deb *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ScreenGrab ${GITHUB_REF_NAME#v}" \
+            --generate-notes

@@ -19,7 +19,7 @@ find_lib() {
             return 0
         fi
     fi
-    for dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64 /lib /usr/lib /usr/local/lib; do
+    for dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu /lib64 /usr/lib64 /lib /usr/lib /usr/local/lib; do
         if [ -e "$dir/$versioned" ]; then
             printf '%s\n' "$dir/$versioned"
             return 0
