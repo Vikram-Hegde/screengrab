@@ -45,9 +45,9 @@ make install       # installs to ~/.local/bin plus a desktop entry and icon
 make dist          # builds dist/screengrab_<version>_<arch>.deb, tarball and SHA256SUMS
 ```
 
-`make` first copies the system X11, Xinerama and Cairo libraries into `vendor/lib`, because Blood
-does not follow symlinks inside a package. Set `PREFIX` if you want to install somewhere other
-than your home directory.
+`make` first copies the system X11, Xinerama and Cairo libraries into `vendor/lib` (Blood does
+not follow symlinks inside a package) and fetches the locked `image` package with `blood pkg
+fetch`. Set `PREFIX` if you want to install somewhere other than your home directory.
 
 To start a capture from the keyboard, bind `screengrab area` in your desktop settings. In GNOME
 that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE and Xfce have

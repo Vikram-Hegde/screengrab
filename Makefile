@@ -10,6 +10,7 @@ all: build
 
 deps:
 	@./scripts/setup-libs.sh
+	@$(BLOOD) pkg fetch
 
 build: deps
 	$(BLOOD) build -o $(BIN)
