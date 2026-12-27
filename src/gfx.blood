@@ -189,14 +189,14 @@ pub fn Canvas.arrow(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f6
     let dy = y2 - y1
     let len = dx.hypot(dy)
     if len < 0.5 { return }
-    let head = f64_max(width * 4.2, 15.0)
-    let head = if head > len * 0.85 { len * 0.85 } else { head }
+    let head = f64_max(width * ARROW_HEAD_SCALE, ARROW_HEAD_MIN)
+    let head = if head > len * ARROW_HEAD_MAX_FRAC { len * ARROW_HEAD_MAX_FRAC } else { head }
     let ux = dx / len
     let uy = dy / len
     let cap = width / 2.0
     // Shaft stops at the base of the head.
-    let bx = x2 - ux * (head - cap * 0.8)
-    let by = y2 - uy * (head - cap * 0.8)
+    let bx = x2 - ux * (head - cap * ARROW_SHAFT_HEAD_FRAC)
+    let by = y2 - uy * (head - cap * ARROW_SHAFT_HEAD_FRAC)
     Cr.new_path(c.cr)
     Cr.move_to(c.cr, x1, y1)
     Cr.line_to(c.cr, bx, by)
@@ -204,7 +204,7 @@ pub fn Canvas.arrow(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f6
     Cr.set_line_width(c.cr, width)
     Cr.set_line_cap(c.cr, CAP_ROUND)
     Cr.stroke(c.cr)
-    let hw = head * 0.52
+    let hw = head * ARROW_HEAD_WIDTH_FRAC
     Cr.new_path(c.cr)
     Cr.move_to(c.cr, x2, y2)
     Cr.line_to(c.cr, x2 - ux * head - uy * hw, y2 - uy * head + ux * hw)

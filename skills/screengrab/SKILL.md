@@ -10,7 +10,7 @@ ScreenGrab is a one-shot Linux CLI: it captures a region, window, full screen or
 - **X11 only.** Every capture needs a working `DISPLAY` (X11 session or XWayland) at 32bpp with 24-bit depth TrueColor. Native Wayland capture is unsupported.
 - **One-shot process.** No daemon; each invocation starts, captures, outputs and exits. Pins and recordings last only while their process/window is open.
 - **Two modes.** Interactive (`screengrab area|window|record` without `--region`/`full`) opens the selection overlay and optional editor. Non-interactive uses `--no-edit` with `--region`, `full`, `last` or `--stdout` and never waits for pointer or keyboard. Scripts should always use the non-interactive form.
-- **Output flags.** With `--no-edit`, `--save PATH` writes PNG, `--copy` copies to clipboard, `--pin` pins, `--stdout` streams PNG bytes. With none of these it saves a default timestamped PNG. `--copy`/`--pin` are only acted on with `--no-edit` (`--stdout` implies it).
+- **Output flags.** With `--no-edit`, `--save PATH` writes PNG, `--copy` copies to clipboard, `--pin` pins, `--stdout` streams PNG bytes. With none of these it saves a default timestamped PNG. `--copy`/`--pin` require `--no-edit`; `--stdout` implies it. Inapplicable flag combinations are rejected with exit `2`, and `--` ends option parsing so flag-like file names work.
 - **Multi-monitor aware.** Xinerama monitor rectangles keep overlay hints/help, the countdown, the editor toolbar and `pin FILE` centring on the pointer's / selection's monitor; the editor toolbar stays inside the monitor fully containing the selection (or the whole screen when the selection spans monitors). `full` captures the whole X root (all monitors); `--region` uses root coordinates. Window snapping trims invisible CSD shadow margins (a maximized window reported larger than its monitor snaps to the monitor), and a drag selection that overshoots a monitor edge by <5% snaps back to that monitor on release; genuinely cross-monitor selections are untouched.
 
 ## Headless / scripted recipes
@@ -88,9 +88,9 @@ Default filenames are `Screenshot_YYYY-MM-DD_HH-MM-SS.png` and `Recording_YYYY-M
 
 ## Exit codes and gotchas
 
-- `0` success (also cancelling the selection overlay or editor); `1` runtime failure (unreachable/missing `DISPLAY`, capture/encode/save/copy/ffmpeg error); `2` usage error (unknown option, malformed `--region`, GIF without `--duration`, no previous region, `pin` with no saved capture); `130` delay countdown cancelled.
+- `0` success (also cancelling the selection overlay or editor); `1` runtime failure (capture/encode/save/copy/ffmpeg error); `2` usage error or missing/unsupported `DISPLAY` (unknown option, inapplicable flags, malformed `--region`, GIF without `--duration`, no previous region, `pin` with no saved capture); `130` delay countdown cancelled.
 - Explicit `--save PATH` overwrites the target; default timestamped saves auto-unique. `--stdout` writes only raw PNG bytes to stdout; keep stdout clean and parse status from stderr.
-- `--region` is honored by `area`, `window`, and `record`; `full` and `last` ignore it. Use `area --region ...` for fixed-rectangle captures.
+- `--region` is honored by `area`, `window`, and `record`; passing it with `full` or `last` is rejected with exit `2`. Use `area --region ...` for fixed-rectangle captures.
 - `last` needs a prior **interactive** selection; an `area --region` capture does not update `last-region`. Pass the same explicit region in scripts instead.
 - Notifications default on: native via `gdbus`/`notify-send`, with an in-app fallback card that holds the process ~1.7 s when no notification service exists; `--no-notify` skips them and `--stdout` suppresses them.
 - Clipboard copy uses `xclip`; if missing the command exits `1` with `copy failed. Is xclip installed and DISPLAY set?`.

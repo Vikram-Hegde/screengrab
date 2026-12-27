@@ -20,36 +20,23 @@ pub fn x11grab_input(disp: str, r: Rect) -> str {
     }
 }
 
-/// Runs one ffmpeg command and returns its exit code (0 on success). A child
-/// that fails surfaces its stderr, and a missing binary gets its own hint.
-fn run_ffmpeg(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+/// Runs one ffmpeg command and returns `(exit_code, error_detail)`. The caller
+/// decides whether to surface the detail (an interrupted MP4 finalises cleanly
+/// despite ffmpeg's non-zero exit status).
+fn run_ffmpeg(cmd: std.sys.Command) -> (u8, str) needs { std.sys.Process } {
     try {
         let out = std.sys.Process.run(cmd)?
-        let failed = match out.status {
-            std.sys.Exit.Code { code } => code != 0u8,
-            _ => true,
-        }
-        if failed && out.stderr.len() > 0 {
-            std.sys.Stdio.eprintln(out.stderr.trim())
-        }
         match out.status {
-            std.sys.Exit.Code { code } => code,
-            _ => 1u8,
+            std.sys.Exit.Code { code } => {
+                let detail = if code != 0u8 { out.stderr.trim().clone() } else { "" }
+                (code, detail)
+            },
+            _ => (1u8, out.stderr.trim().clone()),
         }
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("screengrab: could not run ffmpeg (is it installed?)")
-            1u8
-        },
+        std.sys.IoError { .. } => (1u8, "screengrab: could not run ffmpeg (is it installed?)"),
         std.sys.Nonzero { output } => {
-            // `Process.run` fails with Nonzero for a child that exited non-zero,
-            // carrying its stderr; print it before the generic hint.
-            let detail = output.stderr.trim()
-            if detail.len() > 0 {
-                std.sys.Stdio.eprintln(detail)
-            }
-            std.sys.Stdio.eprintln("screengrab: ffmpeg failed. Check --fps/--duration and that DISPLAY is valid.")
-            1u8
+            (1u8, "${output.stderr.trim()}\nscreengrab: ffmpeg failed. Check --fps/--duration and that DISPLAY is valid.")
         },
     }
 }
@@ -62,7 +49,7 @@ fn record_mp4(
     fps: u64,
     duration: u64,
     input: str,
-) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+) -> (u8, str) needs { std.sys.Process } {
     let cmd = std.sys.command("ffmpeg")
     std.sys.arg(mut cmd, "-hide_banner")
     std.sys.arg(mut cmd, "-loglevel")
@@ -103,7 +90,7 @@ fn record_mp4(
 
 /// Second palettegen/paletteuse pass that turns `scratch` into a GIF at
 /// `final_path`.
-fn convert_gif(scratch: str, final_path: str, fps: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn convert_gif(scratch: str, final_path: str, fps: u64) -> (u8, str) needs { std.sys.Process } {
     let gfps = if fps > 12u64 { 12u64 } else { fps }
     let conv = std.sys.command("ffmpeg")
     std.sys.arg(mut conv, "-hide_banner")
@@ -132,7 +119,7 @@ priv fn record_region(
     duration: u64,
     gif: bool,
     notify: bool,
-) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, X11, Cr } {
+) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, X11, Cr } fails { std.sys.IoError } {
     let r = area.intersect(Rect.new(0, 0, screen.w.to_i64(), screen.h.to_i64()))
     if r.is_empty() {
         std.sys.Stdio.eprintln("screengrab: nothing to record (empty region)")
@@ -173,27 +160,40 @@ priv fn record_region(
     } else {
         std.sys.Stdio.write_out("Recording ${rw} × ${rh} at ${fps} fps → $final_path ($how)\nPress Ctrl+C to stop.\n") ?? {}
     }
-    let code = if gif {
+    // Watch SIGINT/SIGTERM so Ctrl+C lets ffmpeg finalise the MP4 instead of
+    // killing this process before it can report and notify the saved file.
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let (code, detail) = if gif {
         // The scratch MP4 is a private file (mode 0600, O_EXCL, unpredictable
         // name) owned by this process and unlinked on every exit below.
         let tf = try { std.fs_ops.TempFile.create("screengrab-rec-")? } catch {
             std.sys.IoError { .. } => {
+                let _ = std.sys.Signals.close(move watcher)?
                 std.sys.Stdio.eprintln("screengrab: cannot create a scratch recording file")
                 return 2u8
             },
         }
         defer std.fs_ops.TempFile.remove(move tf)
         let scratch = std.fs_ops.TempFile.path(tf)
-        let capture_code = record_mp4(scratch, rw, rh, fps, duration, input)
+        let (capture_code, capture_detail) = record_mp4(scratch, rw, rh, fps, duration, input)
         if capture_code != 0u8 {
-            capture_code
+            (capture_code, capture_detail)
         } else {
             convert_gif(scratch, final_path, fps)
         }
     } else {
         record_mp4(final_path, rw, rh, fps, duration, input)
     }
-    if code != 0u8 { return code }
+    let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(watcher) ?? .None
+    let _ = std.sys.Signals.close(move watcher)?
+    let interrupted = sig is .Some(_)
+    let saved_on_interrupt = interrupted && !gif && (std.sys.Fs.exists(final_path) ?? false)
+    if code != 0u8 && !saved_on_interrupt {
+        if detail.len() > 0 {
+            std.sys.Stdio.eprintln(detail.trim())
+        }
+        return code
+    }
     std.sys.Stdio.write_out("Saved $final_path\n") ?? {}
     if notify {
         notify_or_toast(screen, .Some(r), true, "Recording saved", final_path)

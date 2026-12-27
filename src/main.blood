@@ -20,7 +20,7 @@ fn note(quiet_stdout: bool, s: str) needs { std.sys.Stdio } {
     if quiet_stdout { err(s) } else { out(s) }
 }
 
-fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, X11, Cr, std.Unsafe } {
+fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, X11, Cr, std.Unsafe } {
     let opts = parse_args(std.os.args())
     if opts.error.len() > 0 {
         err("screengrab: ${opts.error}")
@@ -116,7 +116,7 @@ fn cmd_pin(opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.
 // record
 // ---------------------------------------------------------------------------
 
-fn cmd_record(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Unsafe } {
+fn cmd_record(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.Unsafe } {
     let .Some(screen) = open_screen() else { return display_failed() }
     let full = Rect.new(0, 0, screen.w.to_i64(), screen.h.to_i64())
     let area: Rect = match opts.area {
@@ -147,7 +147,13 @@ fn cmd_record(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, 
             return 130u8
         }
     }
-    let rc = record_region(screen, area, opts.save, opts.fps, opts.duration, opts.gif, !opts.no_notify)
+    let rc = try { record_region(screen, area, opts.save, opts.fps, opts.duration, opts.gif, !opts.no_notify)? } catch {
+        std.sys.IoError { .. } => {
+            err("screengrab: recording failed")
+            close_screen(screen)
+            return 1u8
+        },
+    }
     close_screen(screen)
     rc
 }

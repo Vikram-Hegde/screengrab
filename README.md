@@ -53,7 +53,7 @@ To start a capture from the keyboard, bind `screengrab area` in your desktop set
 that is Settings, Keyboard, Custom Shortcuts; `Super+Shift+X` works well. KDE and Xfce have
 similar panels.
 
-Other targets: `make test` (43 tests), `make check`, `make lint`, and `make dev` (debug binary).
+Other targets: `make test` (78 tests), `make check`, `make lint`, and `make dev` (debug binary).
 Pushing a tag such as `v0.1.0` runs the release workflow, which tests amd64 and arm64, builds the
 `.deb` and tarball for both, and attaches them with checksums to a GitHub release.
 
@@ -203,7 +203,7 @@ holds the path used by bare `screengrab pin`, and `last-region` holds `x y w h` 
 - `src/window.blood`, `src/pin.blood`, `src/notify.blood`, `src/record.blood`: windows, pins,
   notifications and ffmpeg commands.
 - `src/state.blood`, `src/icons.blood`, `src/icon_data.blood`: state, history and icons.
-- `src/tests.blood`: 43 tests. `make lint` reports 0 findings.
+- `src/tests.blood`, `src/tests_cli.blood`, `src/tests_editor.blood`, `src/tests_ffi.blood`, `src/tests_io.blood`: 78 tests. `make lint` reports 0 findings.
 
 Xlib and Cairo are called directly from Blood; there is no C wrapper. `src/x11.blood` mirrors the
 few C structs it reads with `@repr(C)`. All drawing happens in software into an ARGB32 buffer:
