@@ -67,6 +67,8 @@ pub fn show_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, de
         },
         .None => ((sw - tw) / 2, i64_max(sh - th - 48, 12)),
     }
+    // The card is override-redirect and never takes focus, so it only ever
+    // sees pointer presses and exposures; a key-press branch would be dead.
     let mask = EXPOSURE_MASK | BUTTON_PRESS_MASK
     let .Some(ws) = AppWindow.open(d, screen.root, px.to_i32(), py.to_i32(), TOAST_W, TOAST_H, mask, XC_LEFT_PTR) else { return }
     let _ = X11.raise_window(d, ws.win)
@@ -89,7 +91,7 @@ pub fn show_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, de
         while X11.pending(d) > 0 {
             let _ = X11.next_event(d, mut ev)
             let typ = ev_type(ev)
-            if typ == EVENT_BUTTON_PRESS || typ == EVENT_KEY_PRESS {
+            if typ == EVENT_BUTTON_PRESS {
                 open = false
             } else if typ == EVENT_EXPOSE {
                 dirty = true
@@ -107,8 +109,18 @@ pub fn show_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, de
     ws.close()
 }
 
+/// Writes two lowercase hex digits for `b`.
+fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b.to_u64() >> 4u64) & 0xfu64
+    let lo = b.to_u64() & 0xfu64
+    out.push_byte(digits.byte(hi))
+    out.push_byte(digits.byte(lo))
+}
+
 /// Quotes `s` as a GVariant text string literal ('...'), escaping backslash,
-/// single quote and control characters so gdbus receives it intact.
+/// single quote, the short-escape control bytes, and every other control byte
+/// as `\u00XX` so gdbus receives it intact.
 pub fn gvariant_quote(s: str) -> str {
     let bs: [u8] = s
     let out = std.bytes.Bytes.new()
@@ -130,6 +142,24 @@ pub fn gvariant_quote(s: str) -> str {
         } else if b == '\t' {
             out.push_byte('\\')
             out.push_byte('t')
+        } else if b == 0x07u8 {
+            out.push_byte('\\')
+            out.push_byte('a')
+        } else if b == 0x08u8 {
+            out.push_byte('\\')
+            out.push_byte('b')
+        } else if b == 0x0bu8 {
+            out.push_byte('\\')
+            out.push_byte('v')
+        } else if b == 0x0cu8 {
+            out.push_byte('\\')
+            out.push_byte('f')
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            out.push_byte('\\')
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            push_hex_byte(mut out, b)
         } else {
             out.push_byte(b)
         }

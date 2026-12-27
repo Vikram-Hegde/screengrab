@@ -37,6 +37,33 @@ tarball="$out/screengrab-${version}-linux-${arch}.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Runtime dependencies for the control file. dpkg-shlibdeps reads the linked
+# libraries and symbol versions out of the binary, so the libc6 floor matches
+# the build runner instead of a hand-written guess; without dpkg-dev, fall back
+# to the build host's glibc version.
+runtime_depends() {
+    binary="$1"
+    if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+        stub="$tmp/shlibdeps"
+        mkdir -p "$stub/debian" "$stub/usr/bin"
+        cp "$binary" "$stub/usr/bin/screengrab"
+        cat > "$stub/debian/control" <<CONTROL
+Source: screengrab
+
+Package: screengrab
+Architecture: $arch
+CONTROL
+        deps=$(cd "$stub" && dpkg-shlibdeps -O usr/bin/screengrab 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+        if [ -n "$deps" ]; then
+            printf '%s\n' "$deps"
+            return 0
+        fi
+    fi
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+    [ -n "${glibc:-}" ] || glibc=2.35
+    printf 'libc6 (>= %s), libx11-6, libxinerama1, libcairo2\n' "$glibc"
+}
+
 if [ "$what" = "all" ] || [ "$what" = "tar" ]; then
     stage="$tmp/tar/screengrab-${version}-linux-${arch}"
     mkdir -p "$stage"
@@ -68,6 +95,11 @@ if [ "$what" = "all" ] || [ "$what" = "deb" ]; then
 
     (cd "$pkg" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
     installed_size=$(du -sk "$pkg/usr" | awk '{print $1}')
+    depends=$(runtime_depends "$bin")
+    if [ -z "$depends" ]; then
+        echo "package: could not determine runtime dependencies" >&2
+        exit 1
+    fi
 
     cat > "$pkg/DEBIAN/control" <<CONTROL
 Package: screengrab
@@ -76,7 +108,7 @@ Section: graphics
 Priority: optional
 Architecture: $arch
 Installed-Size: $installed_size
-Depends: libc6 (>= 2.27), libx11-6, libxinerama1, libcairo2
+Depends: $depends
 Recommends: xclip, ffmpeg
 Maintainer: Vikram Hegde <vikramhegde1440@gmail.com>
 Homepage: https://github.com/Vikram-Hegde/screengrab

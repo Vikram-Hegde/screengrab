@@ -1,36 +1,125 @@
 /// Screen recording through `ffmpeg`'s x11grab input device.
 ///
 /// MP4 is recorded in one pass (H.264, even-padded). GIF is recorded to a
-/// temporary MP4 and converted in a second palettegen/paletteuse pass, which
-/// avoids the live-filter deadlock older ffmpeg builds hit with palettegen on
-/// a live x11grab stream.
+/// private scratch MP4 and converted in a second palettegen/paletteuse pass,
+/// which avoids the live-filter deadlock older ffmpeg builds hit with palettegen
+/// on a live x11grab stream.
 namespace screengrab
 
 fn show_u64(v: u64) -> str {
     std.text.show(v)
 }
 
+/// x11grab input spec for the rectangle `r` on display `disp`, adding the
+/// default screen `.0` unless the display already names one.
+pub fn x11grab_input(disp: str, r: Rect) -> str {
+    if disp.contains(".") {
+        "$disp+${r.x},${r.y}"
+    } else {
+        "$disp.0+${r.x},${r.y}"
+    }
+}
+
+/// Runs one ffmpeg command and returns its exit code (0 on success). A child
+/// that fails surfaces its stderr, and a missing binary gets its own hint.
 fn run_ffmpeg(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     try {
         let out = std.sys.Process.run(cmd)?
-        let code = match out.status {
+        let failed = match out.status {
+            std.sys.Exit.Code { code } => code != 0u8,
+            _ => true,
+        }
+        if failed && out.stderr.len() > 0 {
+            std.sys.Stdio.eprintln(out.stderr.trim())
+        }
+        match out.status {
             std.sys.Exit.Code { code } => code,
             _ => 1u8,
         }
-        if code != 0u8 && out.stderr.len() > 0 {
-            std.sys.Stdio.eprintln(out.stderr.trim())
-        }
-        code
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("screengrab: could not run ffmpeg (is it installed?)")
             1u8
         },
-        std.sys.Nonzero { .. } => {
+        std.sys.Nonzero { output } => {
+            // `Process.run` fails with Nonzero for a child that exited non-zero,
+            // carrying its stderr; print it before the generic hint.
+            let detail = output.stderr.trim()
+            if detail.len() > 0 {
+                std.sys.Stdio.eprintln(detail)
+            }
             std.sys.Stdio.eprintln("screengrab: ffmpeg failed. Check --fps/--duration and that DISPLAY is valid.")
             1u8
         },
     }
+}
+
+/// One-pass MP4 capture of the region into `capture_path`.
+fn record_mp4(
+    capture_path: str,
+    rw: i64,
+    rh: i64,
+    fps: u64,
+    duration: u64,
+    input: str,
+) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "warning")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "x11grab")
+    std.sys.arg(mut cmd, "-draw_mouse")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, show_u64(fps))
+    std.sys.arg(mut cmd, "-video_size")
+    std.sys.arg(mut cmd, "${rw}x${rh}")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, input)
+    if duration > 0 {
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, show_u64(duration))
+    }
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, "pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, "libx264")
+    std.sys.arg(mut cmd, "-preset")
+    std.sys.arg(mut cmd, "veryfast")
+    std.sys.arg(mut cmd, "-crf")
+    std.sys.arg(mut cmd, "18")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "yuv420p")
+    std.sys.arg(mut cmd, "-movflags")
+    std.sys.arg(mut cmd, "+faststart")
+    // The GIF scratch file has no `.mp4` suffix for ffmpeg to guess from.
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "mp4")
+    std.sys.arg(mut cmd, capture_path)
+    run_ffmpeg(cmd)
+}
+
+/// Second palettegen/paletteuse pass that turns `scratch` into a GIF at
+/// `final_path`.
+fn convert_gif(scratch: str, final_path: str, fps: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let gfps = if fps > 12u64 { 12u64 } else { fps }
+    let conv = std.sys.command("ffmpeg")
+    std.sys.arg(mut conv, "-hide_banner")
+    std.sys.arg(mut conv, "-loglevel")
+    std.sys.arg(mut conv, "warning")
+    std.sys.arg(mut conv, "-y")
+    std.sys.arg(mut conv, "-i")
+    std.sys.arg(mut conv, scratch)
+    std.sys.arg(mut conv, "-vf")
+    std.sys.arg(mut conv, "fps=${gfps},scale=iw/2:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer")
+    std.sys.arg(mut conv, "-loop")
+    std.sys.arg(mut conv, "0")
+    std.sys.arg(mut conv, "-f")
+    std.sys.arg(mut conv, "gif")
+    std.sys.arg(mut conv, final_path)
+    run_ffmpeg(conv)
 }
 
 /// Records `area` to `output` (or a default file) with ffmpeg. Returns the
@@ -76,81 +165,35 @@ priv fn record_region(
         }
     }
     let final_path = if explicit { path.clone() } else { unique_path(path) }
-    let tmp_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let capture_path = if gif {
-        state_path_join(tmp_dir, "screengrab-rec-${std.time.wall_ns()}.mp4")
-    } else {
-        final_path.clone()
-    }
     let disp = std.sys.Env.var("DISPLAY") ?? ":0"
-    let input = if disp.contains(".") {
-        "$disp+${r.x},${r.y}"
-    } else {
-        "$disp.0+${r.x},${r.y}"
-    }
-    let cmd = std.sys.command("ffmpeg")
-    std.sys.arg(mut cmd, "-hide_banner")
-    std.sys.arg(mut cmd, "-loglevel")
-    std.sys.arg(mut cmd, "warning")
-    std.sys.arg(mut cmd, "-y")
-    std.sys.arg(mut cmd, "-f")
-    std.sys.arg(mut cmd, "x11grab")
-    std.sys.arg(mut cmd, "-draw_mouse")
-    std.sys.arg(mut cmd, "1")
-    std.sys.arg(mut cmd, "-framerate")
-    std.sys.arg(mut cmd, show_u64(fps))
-    std.sys.arg(mut cmd, "-video_size")
-    std.sys.arg(mut cmd, "${rw}x${rh}")
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, input)
-    if duration > 0 {
-        std.sys.arg(mut cmd, "-t")
-        std.sys.arg(mut cmd, show_u64(duration))
-    }
-    std.sys.arg(mut cmd, "-vf")
-    std.sys.arg(mut cmd, "pad=ceil(iw/2)*2:ceil(ih/2)*2")
-    std.sys.arg(mut cmd, "-c:v")
-    std.sys.arg(mut cmd, "libx264")
-    std.sys.arg(mut cmd, "-preset")
-    std.sys.arg(mut cmd, "veryfast")
-    std.sys.arg(mut cmd, "-crf")
-    std.sys.arg(mut cmd, "18")
-    std.sys.arg(mut cmd, "-pix_fmt")
-    std.sys.arg(mut cmd, "yuv420p")
-    std.sys.arg(mut cmd, "-movflags")
-    std.sys.arg(mut cmd, "+faststart")
-    std.sys.arg(mut cmd, capture_path)
+    let input = x11grab_input(disp, r)
     let how = if gif { "GIF" } else { "MP4" }
     if duration > 0 {
         std.sys.Stdio.write_out("Recording ${rw} × ${rh} at ${fps} fps → $final_path (${duration}s, $how)\n") ?? {}
     } else {
         std.sys.Stdio.write_out("Recording ${rw} × ${rh} at ${fps} fps → $final_path ($how)\nPress Ctrl+C to stop.\n") ?? {}
     }
-    let code = run_ffmpeg(cmd)
-    if code != 0u8 {
-        if gif {
-            let _ = std.sys.Fs.remove(capture_path) ?? {}
+    let code = if gif {
+        // The scratch MP4 is a private file (mode 0600, O_EXCL, unpredictable
+        // name) owned by this process and unlinked on every exit below.
+        let tf = try { std.fs_ops.TempFile.create("screengrab-rec-")? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("screengrab: cannot create a scratch recording file")
+                return 2u8
+            },
         }
-        return code
+        defer std.fs_ops.TempFile.remove(move tf)
+        let scratch = std.fs_ops.TempFile.path(tf)
+        let capture_code = record_mp4(scratch, rw, rh, fps, duration, input)
+        if capture_code != 0u8 {
+            capture_code
+        } else {
+            convert_gif(scratch, final_path, fps)
+        }
+    } else {
+        record_mp4(final_path, rw, rh, fps, duration, input)
     }
-    if gif {
-        let gfps = if fps > 12u64 { 12u64 } else { fps }
-        let conv = std.sys.command("ffmpeg")
-        std.sys.arg(mut conv, "-hide_banner")
-        std.sys.arg(mut conv, "-loglevel")
-        std.sys.arg(mut conv, "warning")
-        std.sys.arg(mut conv, "-y")
-        std.sys.arg(mut conv, "-i")
-        std.sys.arg(mut conv, capture_path)
-        std.sys.arg(mut conv, "-vf")
-        std.sys.arg(mut conv, "fps=${gfps},scale=iw/2:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer")
-        std.sys.arg(mut conv, "-loop")
-        std.sys.arg(mut conv, "0")
-        std.sys.arg(mut conv, final_path)
-        let gif_code = run_ffmpeg(conv)
-        let _ = std.sys.Fs.remove(capture_path) ?? {}
-        if gif_code != 0u8 { return gif_code }
-    }
+    if code != 0u8 { return code }
     std.sys.Stdio.write_out("Saved $final_path\n") ?? {}
     if notify {
         notify_or_toast(screen, .Some(r), true, "Recording saved", final_path)

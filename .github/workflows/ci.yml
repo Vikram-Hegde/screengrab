@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   BLOOD_VERSION: 0.0.25
 
@@ -17,12 +20,12 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libx11-6 libxinerama1 libcairo2
+          sudo apt-get install -y clang dpkg-dev libx11-6 libxinerama1 libcairo2 xvfb ffmpeg
 
       - name: Install Blood
         run: |
           curl -fsSL -o /tmp/blood-install.sh \
-            https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -43,6 +46,32 @@ jobs:
           test -f /usr/share/applications/screengrab.desktop
           test -f /usr/share/icons/hicolor/scalable/apps/screengrab.svg
           test -f /usr/share/doc/screengrab/README.md
+
+      - name: Smoke test under Xvfb
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" sh -eu -c '
+            export HOME="$(mktemp -d)"
+            export XDG_RUNTIME_DIR="$HOME/run"
+            mkdir -p "$XDG_RUNTIME_DIR"
+            chmod 700 "$XDG_RUNTIME_DIR"
+
+            # Capture the full screen as PNG bytes on stdout.
+            screengrab full --no-edit --no-notify --stdout > /tmp/shot.png
+            file /tmp/shot.png | grep -q "PNG image data"
+
+            # Default timestamped save lands in ~/Pictures/Screenshots and is
+            # recorded in history.
+            screengrab full --no-edit --no-notify > /tmp/save.log
+            cat /tmp/save.log
+            ls "$HOME/Pictures/Screenshots"/Screenshot_*.png
+            screengrab history | grep -q "Screenshot_"
+
+            # One-second region recording.
+            screengrab record --region 10,10,320,240 --fps 10 --duration 1 \
+              --no-notify --save /tmp/rec.mp4
+            test -s /tmp/rec.mp4
+            file /tmp/rec.mp4 | grep -Eq "MP4|ISO Media"
+          '
 
       - name: Upload packages
         uses: actions/upload-artifact@v7

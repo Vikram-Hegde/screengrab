@@ -42,16 +42,31 @@ fn badge(mut c: Canvas, cx: f64, top: f64, text: str) needs { Cr } {
     c.text_mid_centered(x + pw / 2.0, y + 13.0, 13.0, text, color_white(), 0.97, true)
 }
 
+/// Shortens `text` until it fits `avail` pixels at `size`, keeping the start
+/// and end with an ellipsis in the middle. Returns `text` unchanged when it
+/// already fits.
+fn fit_label(c: Canvas, text: str, size: f64, bold: bool, avail: f64) -> str needs { Cr } {
+    let label = text.clone()
+    let budget = text.len()
+    while budget > 8u64 && c.text_width(size, label, bold) > avail {
+        budget = budget - 4u64
+        label = elide_middle(text, budget)
+    }
+    label
+}
+
 fn hint_pill(mut c: Canvas, text: str, ui: Rect) needs { Cr } {
-    let tw = c.text_width(13.0, text, false)
-    let pw = f64_min(tw + 30.0, ui.w.to_f64() - 16.0)
+    let avail = f64_max(ui.w.to_f64() - 16.0, 40.0)
+    let label = fit_label(c, text, 13.0, false, f64_max(avail - 30.0, 16.0))
+    let tw = c.text_width(13.0, label, false)
+    let pw = f64_min(tw + 30.0, avail)
     let lo = ui.x.to_f64() + 8.0
     let hi = f64_max(ui.right().to_f64() - pw - 8.0, lo)
     let x = clampf(ui.x.to_f64() + ui.w.to_f64() / 2.0 - pw / 2.0, lo, hi)
-    let top = ui.y.to_f64() + 14.0
+    let top = clampf(ui.y.to_f64() + 14.0, ui.y.to_f64() + 8.0, f64_max(ui.bottom().to_f64() - 40.0, ui.y.to_f64() + 8.0))
     c.fill_round_rect(x, top, pw, 32.0, 10.0, color_ink(), 0.9)
     c.stroke_round_rect(x + 0.5, top + 0.5, pw - 1.0, 31.0, 10.0, 1.0, color_white(), 0.12)
-    c.text_mid_centered(x + pw / 2.0, top + 16.0, 13.0, text, color_white(), 0.94, false)
+    c.text_mid_centered(x + pw / 2.0, top + 16.0, 13.0, label, color_white(), 0.94, false)
 }
 
 fn size_label(r: Rect) -> str {
@@ -68,28 +83,41 @@ fn help_row_s(mut c: Canvas, x: f64, y: f64, key: str, desc: str) needs { Cr } {
 }
 
 /// Help card shown while `?` / `F1` is toggled on in the selection overlay.
+/// The card is laid out at 640×364 and scaled down (never up) to fit the
+/// monitor `ui`, then centred on it and clamped inside its edges.
 fn draw_select_help(mut c: Canvas, wf: f64, hf: f64, ui: Rect) needs { Cr } {
     let cw = 640.0
     let ch = 364.0
-    let x = ui.x.to_f64() + f64_max((ui.w.to_f64() - cw) / 2.0, 8.0)
-    let y = ui.y.to_f64() + f64_max((ui.h.to_f64() - ch) / 2.0, 8.0)
+    let avail_w = f64_max(ui.w.to_f64() - 16.0, 1.0)
+    let avail_h = f64_max(ui.h.to_f64() - 16.0, 1.0)
+    let s = f64_min(1.0, f64_min(avail_w / cw, avail_h / ch))
+    let dw = cw * s
+    let dh = ch * s
+    let lo_x = ui.x.to_f64() + 8.0
+    let lo_y = ui.y.to_f64() + 8.0
+    let x = clampf(ui.x.to_f64() + (ui.w.to_f64() - dw) / 2.0, lo_x, f64_max(ui.right().to_f64() - dw - 8.0, lo_x))
+    let y = clampf(ui.y.to_f64() + (ui.h.to_f64() - dh) / 2.0, lo_y, f64_max(ui.bottom().to_f64() - dh - 8.0, lo_y))
     c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.55)
-    c.fill_round_rect(x, y + 6.0, cw, ch, 14.0, color_black(), 0.34)
-    c.fill_round_rect(x, y, cw, ch, 14.0, color_ink(), 0.988)
-    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 13.5, 1.0, color_white(), 0.14)
-    c.text(x + 28.0, y + 42.0, 19.0, "Selection shortcuts", color_white(), 0.97, true)
-    let kx = x + 32.0
-    help_head_s(mut c, kx, y + 76.0, "Mouse")
-    help_row_s(mut c, kx, y + 100.0, "Drag", "Select an area, release to open the editor")
-    help_row_s(mut c, kx, y + 123.0, "Click a window", "Capture that window right away")
-    help_row_s(mut c, kx, y + 146.0, "Hover a window", "Highlight it (Enter captures it)")
-    help_head_s(mut c, kx, y + 180.0, "Keyboard")
-    help_row_s(mut c, kx, y + 204.0, "Tab", "Toggle area / window mode")
-    help_row_s(mut c, kx, y + 227.0, "Enter", "Capture the hovered window")
-    help_row_s(mut c, kx, y + 250.0, "F", "Capture the whole screen immediately")
-    help_row_s(mut c, kx, y + 273.0, "Esc / right-click", "Cancel")
-    help_row_s(mut c, kx, y + 296.0, "?  or  F1", "Toggle this help")
-    help_row_s(mut c, kx, y + 319.0, "Resize / move area", "After release, use Select (V) in the editor")
+    c.save()
+    c.translate(x, y)
+    Cr.scale(c.cr, s, s)
+    c.fill_round_rect(0.0, 6.0, cw, ch, 14.0, color_black(), 0.34)
+    c.fill_round_rect(0.0, 0.0, cw, ch, 14.0, color_ink(), 0.988)
+    c.stroke_round_rect(0.5, 0.5, cw - 1.0, ch - 1.0, 13.5, 1.0, color_white(), 0.14)
+    c.text(28.0, 42.0, 19.0, "Selection shortcuts", color_white(), 0.97, true)
+    let kx = 32.0
+    help_head_s(mut c, kx, 76.0, "Mouse")
+    help_row_s(mut c, kx, 100.0, "Drag", "Select an area, release to open the editor")
+    help_row_s(mut c, kx, 123.0, "Click a window", "Capture that window right away")
+    help_row_s(mut c, kx, 146.0, "Hover a window", "Highlight it (Enter captures it)")
+    help_head_s(mut c, kx, 180.0, "Keyboard")
+    help_row_s(mut c, kx, 204.0, "Tab", "Toggle area / window mode")
+    help_row_s(mut c, kx, 227.0, "Enter", "Capture the hovered window")
+    help_row_s(mut c, kx, 250.0, "F", "Capture the whole screen immediately")
+    help_row_s(mut c, kx, 273.0, "Esc / right-click", "Cancel")
+    help_row_s(mut c, kx, 296.0, "?  or  F1", "Toggle this help")
+    help_row_s(mut c, kx, 319.0, "Resize / move area", "After release, use Select (V) in the editor")
+    c.restore()
 }
 
 fn render_select(
@@ -246,7 +274,12 @@ pub fn select_region(
             if typ == EVENT_KEY_PRESS {
                 let key = lookup_key(ev)
                 let k = key.keysym
-                if show_help {
+                if k == 0x3fu64 || k == KEY_F1 {
+                    // `?` / `F1` toggles the help card both ways, as it claims.
+                    show_help = !show_help
+                    dirty = true
+                } else if show_help {
+                    // Any other key dismisses the card without firing its action.
                     show_help = false
                     dirty = true
                 } else if k == KEY_ESCAPE {
@@ -255,18 +288,9 @@ pub fn select_region(
                     mode = if mode is .Window { .Area } else { .Window }
                     hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
                     dirty = true
-                } else if k == 0x61u64 || k == 0x41u64 {
-                    mode = .Area
-                    dirty = true
-                } else if k == 0x77u64 || k == 0x57u64 {
-                    mode = .Window
-                    dirty = true
                 } else if k == 0x66u64 || k == 0x46u64 {
                     result = .Some(full)
                     done = true
-                } else if k == 0x3fu64 || k == KEY_F1 {
-                    show_help = true
-                    dirty = true
                 } else if k == KEY_RETURN {
                     match hover {
                         .Some(hr) => {

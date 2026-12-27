@@ -12,11 +12,17 @@ deps:
 	@./scripts/setup-libs.sh
 	@$(BLOOD) pkg fetch
 
-build: deps
-	$(BLOOD) build -o $(BIN)
+build: $(BIN)
 
-dev: deps
-	$(BLOOD) build --dev -o bin/screengrab-dev
+$(BIN): $(SOURCES) | deps
+	$(BLOOD) build -o $(BIN)
+	@touch $@
+
+dev: bin/screengrab-dev
+
+bin/screengrab-dev: $(SOURCES) | deps
+	$(BLOOD) build --dev -o $@
+	@touch $@
 
 test: deps
 	$(BLOOD) test

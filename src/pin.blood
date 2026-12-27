@@ -9,6 +9,24 @@ pub struct PinItem {
     pub y: i32
 }
 
+/// Largest image edge a pin window accepts (the 2px border on each side must
+/// still fit the 20 000px window limit).
+pub const PIN_MAX_DIM: u64 = 19_996
+/// Most pixels a single pin window may cover (64 megapixels).
+pub const PIN_MAX_PIXELS: u64 = 64_000_000
+
+/// Window size for a pin showing an image of `w` × `h` pixels: the image plus
+/// a 2px border on every side. Answers `None` for an empty image, one past
+/// [[PIN_MAX_DIM]], or one past [[PIN_MAX_PIXELS]], before any arithmetic can
+/// overflow or a cast can wrap. Pure, so tests pin the bounds.
+pub fn pin_window_size(w: u64, h: u64) -> Option<(u32, u32)> {
+    if w == 0u64 || h == 0u64 || w > PIN_MAX_DIM || h > PIN_MAX_DIM { return .None }
+    let ww = w + 4u64
+    let hh = h + 4u64
+    if ww > PIN_MAX_PIXELS / hh { return .None }
+    .Some((ww.to_u32(), hh.to_u32()))
+}
+
 priv struct PinWindow {
     app: AppWindow
     image: Bitmap
@@ -34,11 +52,9 @@ fn render_pin(mut p: PinWindow) needs { Cr } {
 }
 
 fn open_pin(screen: Screen, move item: PinItem) -> Option<PinWindow> needs { X11, Cr } {
-    let w = item.image.w + 4u64
-    let h = item.image.h + 4u64
-    if w == 0 || h == 0 || w > 20_000u64 || h > 20_000u64 { return .None }
+    let .Some((ww, hh)) = pin_window_size(item.image.w, item.image.h) else { return .None }
     let mask = KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK
-    let .Some(app) = AppWindow.open(screen.d, screen.root, item.x, item.y, w.to_u32(), h.to_u32(), mask, XC_FLEUR) else { return .None }
+    let .Some(app) = AppWindow.open(screen.d, screen.root, item.x, item.y, ww, hh, mask, XC_FLEUR) else { return .None }
     let _ = X11.raise_window(screen.d, app.win)
     let p = PinWindow {
         app,
@@ -97,15 +113,20 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
                     pins[i].off_y = ev_y_root(ev).to_i32() - pins[i].y
                     pins[i].dirty = true
                     let _ = X11.raise_window(d, wid)
+                    // Grab the pointer for the drag so motion and the release
+                    // still arrive when the cursor leaves the pin window.
+                    let _ = X11.grab_pointer(d, wid, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
                     let _ = X11.set_input_focus(d, wid, 1, 0)
                     let _ = X11.flush(d)
                 } else if btn == BUTTON_RIGHT || btn == BUTTON_MIDDLE {
                     pins[i].closing = true
                 }
             } else if typ == EVENT_BUTTON_RELEASE {
-                if ev_button(ev) == BUTTON_LEFT {
+                if ev_button(ev) == BUTTON_LEFT && pins[i].dragging {
                     pins[i].dragging = false
                     pins[i].dirty = true
+                    let _ = X11.ungrab_pointer(d, 0)
+                    let _ = X11.flush(d)
                 }
             } else if typ == EVENT_MOTION_NOTIFY {
                 if pins[i].dragging {
@@ -135,16 +156,29 @@ pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr,
             }
             k += 1u64
         }
-        let survivors: Vec<PinWindow> = Vec.with_capacity(pins.len())
-        for p in move pins {
-            if p.closing {
-                p.app.close()
-            } else {
-                survivors.push(move p)
-            }
+        // Reap closed windows, rebuilding the list only when one closed.
+        let any_closing = false
+        let n: u64 = 0
+        while n < pins.len() {
+            if pins[n].closing { any_closing = true }
+            n += 1u64
         }
-        pins = survivors
+        if any_closing {
+            let survivors: Vec<PinWindow> = Vec.with_capacity(pins.len())
+            for p in move pins {
+                if p.closing {
+                    // A closing pin may still hold the drag grab.
+                    if p.dragging { let _ = X11.ungrab_pointer(d, 0) }
+                    p.app.close()
+                } else {
+                    survivors.push(move p)
+                }
+            }
+            pins = survivors
+        }
         if pins.len() == 0 {
+            let _ = X11.ungrab_pointer(d, 0)
+            let _ = X11.flush(d)
             running = false
         } else {
             std.time.sleep(std.time.millis(5))

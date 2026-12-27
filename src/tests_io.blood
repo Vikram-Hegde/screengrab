@@ -1,0 +1,193 @@
+/// Tests for the I/O-side pure helpers: path elision, GVariant quoting,
+/// history trimming, x11grab input specs and pin window bounds.
+namespace screengrab
+
+/// Decodes `bs` as UTF-8 text (empty when invalid). Lets a test build control
+/// characters without relying on string escapes.
+priv fn bytes_str(bs: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bs)
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Toast / hint text elision
+// ---------------------------------------------------------------------------
+
+test "elide_middle keeps short text unchanged" {
+    assert elide_middle("", 10u64) == ""
+    assert elide_middle("hello", 10u64) == "hello"
+    // Exactly at the limit is still not elided.
+    assert elide_middle("hello", 5u64) == "hello"
+}
+
+test "elide_middle keeps both ends with a middle ellipsis" {
+    let long = "abcdefghijklmnop"
+    let out = elide_middle(long, 10u64)
+    assert out.starts_with("abcd")
+    assert out.ends_with("mnop")
+    assert out.contains("…")
+    assert !out.contains("efgh")
+    // Four kept bytes plus the three-byte ellipsis plus five kept bytes.
+    assert out.len() == 12u64
+}
+
+test "elide_middle truncates without an ellipsis below five chars" {
+    assert elide_middle("abcdefgh", 4u64) == "abcd"
+    assert elide_middle("abcdefgh", 0u64) == ""
+}
+
+test "elide_middle never splits a UTF-8 character" {
+    let s = "héllo wörld"
+    let out = elide_middle(s, 8u64)
+    assert out == "hé…rld"
+    // The bytes are valid UTF-8, so decoding them back succeeds.
+    assert (std.text.from_utf8(std.bytes.of_str(out)) ?? "") == out
+}
+
+// ---------------------------------------------------------------------------
+// GVariant quoting for gdbus
+// ---------------------------------------------------------------------------
+
+test "gvariant_quote quotes and escapes the text it must" {
+    assert gvariant_quote("") == "''"
+    assert gvariant_quote("ScreenGrab") == "'ScreenGrab'"
+    assert gvariant_quote("a'b\\c") == "'a\\'b\\\\c'"
+    assert gvariant_quote("a\tb\nc\rd") == "'a\\tb\\nc\\rd'"
+    // Non-ASCII UTF-8 passes through untouched.
+    assert gvariant_quote("héllo") == "'héllo'"
+}
+
+test "gvariant_quote escapes every control byte" {
+    // Short GVariant escapes.
+    assert gvariant_quote(bytes_str([0x07u8])) == "'\\a'"
+    assert gvariant_quote(bytes_str([0x08u8])) == "'\\b'"
+    assert gvariant_quote(bytes_str([0x0bu8])) == "'\\v'"
+    assert gvariant_quote(bytes_str([0x0cu8])) == "'\\f'"
+    // Other C0 controls use \u00XX.
+    assert gvariant_quote(bytes_str([0x01u8])) == "'\\u0001'"
+    assert gvariant_quote(bytes_str([0x1bu8])) == "'\\u001b'"
+    assert gvariant_quote(bytes_str([0x1fu8])) == "'\\u001f'"
+    // DEL is escaped as well.
+    assert gvariant_quote(bytes_str([0x7fu8])) == "'\\u007f'"
+    // A NUL byte cannot reach here through `str`, but surrounding text stays intact.
+    let mixed = bytes_str([0x41u8, 0x1bu8, 0x5bu8, 0x33u8, 0x31u8, 0x6du8])
+    assert gvariant_quote(mixed) == "'A\\u001b[31m'"
+}
+
+// ---------------------------------------------------------------------------
+// History trimming
+// ---------------------------------------------------------------------------
+
+test "trim_history_text leaves a file at or under the cap alone" {
+    let small = "a\nb\n"
+    assert trim_history_text(small, 1000u64) is .None
+    assert trim_history_text(small, 2u64) is .None
+    assert trim_history_text("", 10u64) is .None
+}
+
+test "trim_history_text keeps the newest lines with trailing newlines" {
+    let many = "l1\nl2\nl3\nl4\nl5\n"
+    let .Some(trimmed) = trim_history_text(many, 3u64) else { assert false; return }
+    assert trimmed == "l3\nl4\nl5\n"
+    let .Some(two) = trim_history_text(many, 2u64) else { assert false; return }
+    assert two == "l4\nl5\n"
+}
+
+test "trim_history_text skips blank rows in the kept tail" {
+    let spaced = "a\n\nb\nc\n"
+    let .Some(t) = trim_history_text(spaced, 2u64) else { assert false; return }
+    assert t == "b\nc\n"
+}
+
+test "history stays append-only and is capped by save_png" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        let count = HISTORY_MAX_LINES + 20u64
+        let i: u64 = 0
+        while i < count {
+            save_png("/shots/$i.png", b"x", 10u64, 10u64)?
+            i += 1u64
+        }
+        let lines = history_lines(HISTORY_MAX_LINES + 100u64)
+        assert lines.len() == HISTORY_MAX_LINES
+        // The newest capture is the last line; the oldest ones were trimmed.
+        assert lines[lines.len() - 1u64].ends_with("/shots/${count - 1u64}.png")
+        assert !lines[0].ends_with("/shots/0.png")
+        // The file itself was trimmed to the cap rather than growing forever.
+        let text = std.sys.Fs.read_text("/state/screengrab/history.tsv")?
+        assert text.lines().len() == HISTORY_MAX_LINES
+    }
+}
+
+test "history_lines keeps its oldest-first output shape" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        save_png("/shots/a.png", b"x", 20u64, 10u64)?
+        save_png("/shots/b.png", b"x", 30u64, 10u64)?
+        let lines = history_lines(10u64)
+        assert lines.len() == 2u64
+        assert lines[0].contains("20 × 10") && lines[0].ends_with("/shots/a.png")
+        assert lines[1].contains("30 × 10") && lines[1].ends_with("/shots/b.png")
+        assert last_saved() is .Some("/shots/b.png")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording input spec
+// ---------------------------------------------------------------------------
+
+test "x11grab_input adds the default screen only when missing" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert x11grab_input(":0", r) == ":0.0+10,20"
+    assert x11grab_input(":1", r) == ":1.0+10,20"
+    assert x11grab_input(":0.1", r) == ":0.1+10,20"
+    assert x11grab_input("host:2.0", r) == "host:2.0+10,20"
+    let off = Rect.new(-5, 40, 100, 50)
+    assert x11grab_input(":0", off) == ":0.0+-5,40"
+}
+
+// ---------------------------------------------------------------------------
+// Pin window bounds
+// ---------------------------------------------------------------------------
+
+test "pin_window_size guards padding and pixel budget before casting" {
+    assert pin_window_size(0u64, 10u64) is .None
+    assert pin_window_size(10u64, 0u64) is .None
+    assert pin_window_size(1u64 << 63u64, 1u64) is .None
+    assert pin_window_size(1u64, 1u64 << 63u64) is .None
+    assert pin_window_size(PIN_MAX_DIM + 1u64, 10u64) is .None
+    assert pin_window_size(10u64, PIN_MAX_DIM + 1u64) is .None
+
+    let .Some((w, h)) = pin_window_size(100u64, 50u64) else { assert false; return }
+    assert w == 104u32 && h == 54u32
+
+    // 7996 + 4 = 8000 on each side: exactly at the 64-megapixel budget.
+    let .Some((big_w, big_h)) = pin_window_size(7996u64, 7996u64) else { assert false; return }
+    assert big_w == 8000u32 && big_h == 8000u32
+    // One pixel more overflows the budget.
+    assert pin_window_size(7997u64, 7996u64) is .None
+    // Very wide strips still fit under the dimension cap and pixel budget.
+    let .Some((wide_w, wide_h)) = pin_window_size(PIN_MAX_DIM, 10u64) else { assert false; return }
+    assert wide_w == 20_000u32 && wide_h == 14u32
+    assert pin_window_size(PIN_MAX_DIM, PIN_MAX_DIM) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Overlay hint fitting (Cairo text metrics)
+// ---------------------------------------------------------------------------
+
+test "overlay hint label elides to fit a narrow monitor" {
+    provide { Cr } {
+        let c = Canvas.new(80, 40)
+        let hint = "Drag to select an area · Click a window · Tab: window mode · Esc: cancel"
+        let avail = 120.0
+        let label = fit_label(c, hint, 13.0, false, avail)
+        assert c.text_width(13.0, label, false) <= avail
+        assert label.len() < hint.len()
+        assert label.contains("…")
+        // A label that already fits comes back unchanged.
+        assert fit_label(c, "Esc: cancel", 13.0, false, 400.0) == "Esc: cancel"
+        c.release()
+    }
+}

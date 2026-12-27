@@ -69,7 +69,7 @@ pub fn parent_dir(path: str) -> str {
         i += 1
     }
     if idx <= 0 { return "" }
-    path[0..idx.to_u64()]
+    path[0..idx.to_u64()].clone()
 }
 
 fn file_stem(path: str) -> (str, str) {
@@ -106,15 +106,63 @@ pub fn unique_path(path: str) -> str needs { std.sys.Fs } {
     "${stem}-${n}${ext}"
 }
 
+/// History lines kept in `history.tsv`; older lines are trimmed away.
+pub const HISTORY_MAX_LINES: u64 = 1000
+
+/// Keeps at most the last `max_lines` lines of `text` (blank rows dropped),
+/// each ending in `\n`. Returns `None` when `text` already fits so callers can
+/// skip the rewrite. Pure, so tests pin the trimming rule.
+pub fn trim_history_text(text: str, max_lines: u64) -> Option<str> {
+    let lines = text.lines()
+    if lines.len() <= max_lines { return .None }
+    let start = lines.len() - max_lines
+    let out = std.bytes.Bytes.new()
+    for i in start..lines.len() {
+        let line = lines[i]
+        if line.len() > 0 {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    .Some(try { out.to_str()? } catch { std.Malformed { .. } => text.clone() })
+}
+
+/// Appends one line to a file with `O_APPEND`, so concurrent captures add
+/// their lines without a read-modify-write race losing either one.
+fn append_history_line(file: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line)?
+}
+
+/// Trims `history.tsv` back to [[HISTORY_MAX_LINES]] and replaces it
+/// atomically. Callers hold the history lock so no appended line is lost.
+fn trim_history(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(file) ?? ""
+    match trim_history_text(text, HISTORY_MAX_LINES) {
+        .Some(trimmed) => std.sys.Fs.write_atomic(file, std.bytes.of_str(trimmed))?,
+        .None => {},
+    }
+}
+
 fn record_history(path: str, w: u64, h: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = state_dir()
     std.sys.Fs.make_dir_all(dir)?
     let file = state_path_join(dir, "history.tsv")
+    let lock = state_path_join(dir, "history.lock")
     let ts = std.sys.Clock.wall()
     let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
     let line = "${civil_stamp(dt)}\t${w} × ${h}\t${path}\n"
-    let prev = std.sys.Fs.read_text(file) ?? ""
-    std.sys.Fs.write(file, std.bytes.of_str("$prev$line"))?
+    // The lock file is stable across trims, so concurrent captures serialize
+    // their append-and-trim instead of racing a read-modify-write.
+    let recorded = try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive, { =>
+            append_history_line(file, line)?
+            trim_history(file)?
+        })?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = recorded
     std.sys.Fs.write(state_path_join(dir, "last-capture"), std.bytes.of_str(path))?
 }
 
@@ -192,11 +240,19 @@ pub fn load_last_region() -> Option<Rect> needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Copies PNG bytes to the X11 CLIPBOARD selection through `xclip`.
-pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let path = state_path_join(dir, "screengrab-clip-${std.time.wall_ns()}.png")
-    let wrote = try { std.sys.Fs.write(path, png)?; true } catch { std.sys.IoError { .. } => false }
+///
+/// The bytes go through a private scratch file (`std.fs_ops.TempFile`: mode
+/// 0600, `O_EXCL`, unpredictable name from the OS entropy source, never a
+/// pre-existing or planted path) and it is unlinked on every exit, including a
+/// missing or failing `xclip`.
+pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tf = try { std.fs_ops.TempFile.create("screengrab-clip-")? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.fs_ops.TempFile.remove(move tf)
+    let wrote = try { std.fs_ops.TempFile.write_all(tf, png)?; true } catch { std.sys.IoError { .. } => false }
     if !wrote { return false }
+    let path = std.fs_ops.TempFile.path(tf)
     let cmd = std.sys.command("xclip")
     std.sys.arg(mut cmd, "-selection")
     std.sys.arg(mut cmd, "clipboard")
@@ -204,7 +260,7 @@ pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.P
     std.sys.arg(mut cmd, "image/png")
     std.sys.arg(mut cmd, "-i")
     std.sys.arg(mut cmd, path)
-    let ok = try {
+    try {
         let out = std.sys.Process.run(cmd)?
         match out.status {
             std.sys.Exit.Code { code } => code == 0u8,
@@ -214,8 +270,4 @@ pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.P
         std.sys.IoError { .. } => false,
         std.sys.Nonzero { .. } => false,
     }
-    if ok {
-        let _ = std.sys.Fs.remove(path) ?? {}
-    }
-    ok
 }
