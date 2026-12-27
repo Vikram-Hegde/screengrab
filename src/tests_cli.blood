@@ -1,0 +1,118 @@
+/// Command-line parsing tests covering the `--` terminator, help newline and
+/// inapplicable flag validation.
+namespace screengrab
+
+test "cli double dash stops option parsing" {
+    let p = parse_args(["pin", "--", "-weird.png"])
+    assert p.error.len() == 0
+    assert p.cmd is .Pin && p.file == "-weird.png"
+    assert p.only_positional
+
+    let p2 = parse_args(["pin", "--", "--help"])
+    assert p2.error.len() == 0 && p2.cmd is .Pin && p2.file == "--help"
+
+    let h = parse_args(["history", "--", "--help"])
+    assert h.cmd is .History
+    assert h.error.len() > 0 && h.error.contains("--help")
+
+    let h2 = parse_args(["history", "--", "5"])
+    assert h2.error.len() == 0 && h2.cmd is .History && h2.history_n == 5
+
+    let f = parse_args(["--", "full"])
+    assert f.error.len() == 0 && f.cmd is .Full
+
+    let help = parse_args(["--", "--help"])
+    assert help.error.len() > 0 && !(help.cmd is .Help)
+    let short_help = parse_args(["--", "-h"])
+    assert short_help.error.len() > 0 && !(short_help.cmd is .Help)
+    let version = parse_args(["--", "-V"])
+    assert version.error.len() > 0 && !(version.cmd is .Version)
+
+    let area_arg = parse_args(["area", "--", "-weird.png"])
+    assert area_arg.error.len() > 0 && area_arg.error.contains("unexpected argument")
+}
+
+test "cli help text ends with a newline" {
+    let u = usage_text()
+    assert u.len() > 0
+    assert u.ends_with("skips notifications.\n")
+    assert u.ends_with("\n")
+    assert !u.ends_with("\n\n")
+    assert version_text().starts_with("screengrab")
+}
+
+test "cli rejects output flags without --no-edit" {
+    let c1 = parse_args(["area", "-c"])
+    assert c1.error.len() > 0 && c1.error.contains("--no-edit")
+    let c2 = parse_args(["area", "--copy"])
+    assert c2.error.len() > 0 && c2.error.contains("--no-edit")
+    let p1 = parse_args(["area", "-p"])
+    assert p1.error.len() > 0 && p1.error.contains("--no-edit")
+    let p2 = parse_args(["area", "--pin"])
+    assert p2.error.len() > 0 && p2.error.contains("--no-edit")
+    let ok = parse_args(["area", "--no-edit", "-c", "-p"])
+    assert ok.error.len() == 0 && ok.no_edit && ok.copy && ok.pin
+    let so = parse_args(["area", "--stdout"])
+    assert so.error.len() == 0 && so.stdout_png && so.no_edit
+}
+
+test "cli rejects region on full and last" {
+    let f = parse_args(["full", "--region", "1,2,3,4"])
+    assert f.error.len() > 0 && f.error.contains("--region")
+    let f2 = parse_args(["full", "--region=1,2,3,4"])
+    assert f2.error.len() > 0 && f2.error.contains("--region")
+    let l = parse_args(["last", "--region", "1,2,3,4"])
+    assert l.error.len() > 0 && l.error.contains("--region")
+    let a = parse_args(["area", "--region", "1,2,3,4"])
+    assert a.error.len() == 0 && a.area is .Some(_)
+    let w = parse_args(["window", "--region=1,2,3,4"])
+    assert w.error.len() == 0 && w.area is .Some(_)
+    let r = parse_args(["record", "--region", "1,2,3,4"])
+    assert r.error.len() == 0 && r.area is .Some(_)
+}
+
+test "cli rejects capture-only flags on record" {
+    let c = parse_args(["record", "--copy"])
+    assert c.error.len() > 0 && c.error.contains("--copy")
+    let c2 = parse_args(["record", "--no-edit", "--copy"])
+    assert c2.error.len() > 0 && c2.error.contains("--copy")
+    let p = parse_args(["record", "-p"])
+    assert p.error.len() > 0 && p.error.contains("--pin")
+    let s = parse_args(["record", "--stdout"])
+    assert s.error.len() > 0 && s.error.contains("--stdout")
+    let ok = parse_args(["record", "--region", "0,0,100,100", "--gif", "--fps", "10", "--duration", "5", "--no-notify"])
+    assert ok.error.len() == 0 && ok.gif && ok.fps == 10 && ok.duration == 5
+    assert ok.fps_set && ok.duration_set
+}
+
+test "cli rejects record flags on history pin help and version" {
+    let h = parse_args(["history", "--gif"])
+    assert h.error.len() > 0 && h.error.contains("--gif")
+    let h2 = parse_args(["history", "--fps", "10"])
+    assert h2.error.len() > 0 && h2.error.contains("--fps")
+    let h3 = parse_args(["history", "--duration=5"])
+    assert h3.error.len() > 0 && h3.error.contains("--duration")
+    let h4 = parse_args(["history", "--stdout"])
+    assert h4.error.len() > 0 && h4.error.contains("--stdout")
+
+    let p = parse_args(["pin", "--gif"])
+    assert p.error.len() > 0 && p.error.contains("--gif")
+    let p2 = parse_args(["pin", "shot.png", "--fps", "12"])
+    assert p2.error.len() > 0 && p2.error.contains("--fps")
+    let p3 = parse_args(["pin", "--duration", "2"])
+    assert p3.error.len() > 0 && p3.error.contains("--duration")
+    let p4 = parse_args(["pin", "--stdout"])
+    assert p4.error.len() > 0 && p4.error.contains("--stdout")
+
+    let help = parse_args(["help", "--gif"])
+    assert help.error.len() > 0 && help.error.contains("--gif")
+    let ver = parse_args(["version", "--fps=15"])
+    assert ver.error.len() > 0 && ver.error.contains("--fps")
+    let ver2 = parse_args(["--stdout", "-V"])
+    assert ver2.error.len() > 0 && ver2.error.contains("--stdout")
+
+    let hok = parse_args(["history", "5"])
+    assert hok.error.len() == 0 && hok.history_n == 5
+    let pok = parse_args(["pin", "--", "-weird.png"])
+    assert pok.error.len() == 0 && pok.cmd is .Pin && pok.file == "-weird.png"
+}

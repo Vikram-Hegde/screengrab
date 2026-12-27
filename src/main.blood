@@ -50,7 +50,7 @@ fn close_screen(screen: Screen) needs { X11 } {
 fn display_failed() -> u8 needs { std.sys.Stdio } {
     err("screengrab: cannot open the X display.")
     err("ScreenGrab needs an X11 display (an X11 session, or XWayland). Check $$DISPLAY.")
-    1u8
+    2u8
 }
 
 // ---------------------------------------------------------------------------
@@ -165,15 +165,10 @@ fn cmd_capture(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env,
 }
 
 fn capture_flow(screen: Screen, full: Rect, opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Unsafe } {
-    if opts.cmd is .Full {
-        if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
-        let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
-            err("screengrab: screen capture failed")
-            return 1u8
-        }
-        return finish_capture(screen, move shot, full, opts)
-    }
-    if opts.cmd is .Last {
+    // Resolve any non-interactive target first (so bad regions fail before the countdown).
+    let fixed: Option<Rect> = if opts.cmd is .Full {
+        .Some(full)
+    } else if opts.cmd is .Last {
         let .Some(prev) = load_last_region() else {
             err("screengrab: no previous region yet. Select an area once first.")
             return 2u8
@@ -183,43 +178,37 @@ fn capture_flow(screen: Screen, full: Rect, opts: Options) -> u8 needs { X11, Cr
             err("screengrab: the previous region is outside the current screen")
             return 2u8
         }
-        if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
-        let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
-            err("screengrab: screen capture failed")
-            return 1u8
+        .Some(area)
+    } else {
+        match opts.area {
+            .Some(r) => {
+                let area = r.intersect(full)
+                if area.is_empty() {
+                    err("screengrab: --region is outside the screen (${screen.w} × ${screen.h})")
+                    return 2u8
+                }
+                .Some(area)
+            },
+            .None => .None,
         }
-        return finish_capture(screen, move shot, area, opts)
     }
-    // Area / Window with an explicit --region skips the selection overlay.
-    match opts.area {
-        .Some(r) => {
-            let area = r.intersect(full)
-            if area.is_empty() {
-                err("screengrab: --region is outside the screen (${screen.w} × ${screen.h})")
-                return 2u8
-            }
-            if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
-            let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
-                err("screengrab: screen capture failed")
-                return 1u8
-            }
-            finish_capture(screen, move shot, area, opts)
-        },
+    if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
+    let .Some(shot0) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+        err("screengrab: screen capture failed")
+        return 1u8
+    }
+    let (area, shot): (Rect, Bitmap) = match fixed {
+        .Some(a) => (a, shot0),
         .None => {
-            if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
-            let .Some(shot0) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
-                err("screengrab: screen capture failed")
-                return 1u8
-            }
             let mode: SelectMode = if opts.cmd is .Window { .Window } else { .Area }
             let hint_area = "Drag to select an area · Click a window · Tab: window mode · F: full screen · Esc: cancel"
             let hint_window = "Click a window to capture · Tab: area mode · F: full screen · Esc: cancel"
             let .Some(outcome) = select_region(screen, move shot0, mode, hint_area, hint_window) else { return 0u8 }
             let _ = save_last_region(outcome.area)
-            let area = outcome.area
-            finish_capture(screen, move outcome.shot, area, opts)
+            (outcome.area, outcome.shot)
         },
     }
+    finish_capture(screen, move shot, area, opts)
 }
 
 fn finish_capture(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {

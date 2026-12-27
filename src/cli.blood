@@ -30,6 +30,9 @@ pub struct Options {
     pub history_n: u64 = 10
     pub file: str = ""
     pub error: str = ""
+    pub only_positional: bool = false
+    pub fps_set: bool = false
+    pub duration_set: bool = false
 }
 
 pub fn version_text() -> str {
@@ -37,7 +40,7 @@ pub fn version_text() -> str {
 }
 
 pub fn usage_text() -> str {
-"""
+    let body = """
 ScreenGrab: native screenshot and annotation tool for Linux (X11)
 
 USAGE
@@ -102,6 +105,7 @@ OUTPUT
   is available a small in-app card is shown instead. --no-notify or --stdout
   skips notifications.
 """
+    "${body}\n"
 }
 
 fn parse_u64_arg(v: str) -> Option<u64> {
@@ -140,10 +144,54 @@ fn command_of(name: str) -> Option<Command> {
         "record" | "rec" => .Some(Command.Record),
         "pin" => .Some(Command.Pin),
         "history" | "hist" => .Some(Command.History),
-        "help" | "--help" | "-h" => .Some(Command.Help),
-        "version" | "--version" | "-V" => .Some(Command.Version),
+        "help" => .Some(Command.Help),
+        "version" => .Some(Command.Version),
         _ => .None,
     }
+}
+
+fn command_name(c: Command) -> str {
+    match c {
+        .Area => "area",
+        .Full => "full",
+        .Window => "window",
+        .Last => "last",
+        .Record => "record",
+        .Pin => "pin",
+        .History => "history",
+        .Help => "help",
+        .Version => "version",
+    }
+}
+
+fn is_capture_cmd(c: Command) -> bool {
+    match c {
+        .Area | .Full | .Window | .Last => true,
+        _ => false,
+    }
+}
+
+fn validate_options(o: Options) -> str {
+    let name = command_name(o.cmd)
+    if o.cmd is .Record {
+        if o.copy { return "option --copy is not valid with record" }
+        if o.pin { return "option --pin is not valid with record" }
+        if o.stdout_png { return "option --stdout is not valid with record" }
+    } else if !is_capture_cmd(o.cmd) {
+        if o.gif { return "option --gif is not valid with $name" }
+        if o.fps_set { return "option --fps is not valid with $name" }
+        if o.duration_set { return "option --duration is not valid with $name" }
+        if o.stdout_png { return "option --stdout is not valid with $name" }
+        if o.copy { return "option --copy is not valid with $name" }
+        if o.pin { return "option --pin is not valid with $name" }
+    }
+    if !o.no_edit && o.copy { return "option --copy requires --no-edit" }
+    if !o.no_edit && o.pin { return "option --pin requires --no-edit" }
+    if !o.no_edit && o.stdout_png { return "option --stdout requires --no-edit" }
+    if (o.cmd is .Full || o.cmd is .Last) && o.area is .Some(_) {
+        return "option --region is not valid with $name"
+    }
+    ""
 }
 
 /// Parses `screengrab` arguments (without the program name). Unknown flags and
@@ -154,103 +202,119 @@ pub fn parse_args(args: Vec<str>) -> Options {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "--" {
-            // Treat all remaining tokens as command/file names.
-        } else if a == "-h" || a == "--help" {
-            opts.cmd = .Help
-            return opts
-        } else if a == "-V" || a == "--version" {
-            opts.cmd = .Version
-            return opts
-        } else if a == "--no-edit" {
-            opts.no_edit = true
-        } else if a == "--stdout" {
-            opts.stdout_png = true
-            opts.no_edit = true
-        } else if a == "--no-notify" {
-            opts.no_notify = true
-        } else if a == "-c" || a == "--copy" {
-            opts.copy = true
-        } else if a == "-p" || a == "--pin" {
-            opts.pin = true
-        } else if a == "--gif" {
-            opts.gif = true
-        } else if a == "-d" || a == "--delay" {
-            i += 1u64
-            if i >= args.len() {
-                opts.error = "option $a needs a value"
+        if a == "--" && !opts.only_positional {
+            opts.only_positional = true
+        } else if !opts.only_positional && a.len() > 1 && a.starts_with("-") {
+            if a == "-h" || a == "--help" {
+                opts.cmd = .Help
+                opts.error = validate_options(opts)
+                return opts
+            } else if a == "-V" || a == "--version" {
+                opts.cmd = .Version
+                opts.error = validate_options(opts)
+                return opts
+            } else if a == "--no-edit" {
+                opts.no_edit = true
+            } else if a == "--stdout" {
+                opts.stdout_png = true
+                opts.no_edit = true
+            } else if a == "--no-notify" {
+                opts.no_notify = true
+            } else if a == "-c" || a == "--copy" {
+                opts.copy = true
+            } else if a == "-p" || a == "--pin" {
+                opts.pin = true
+            } else if a == "--gif" {
+                opts.gif = true
+            } else if a == "-d" || a == "--delay" {
+                i += 1u64
+                if i >= args.len() {
+                    opts.error = "option $a needs a value"
+                    return opts
+                }
+                match parse_u64_arg(args[i]) {
+                    .Some(n) => opts.delay = n,
+                    .None => { opts.error = "invalid delay: ${args[i]}"; return opts },
+                }
+            } else if a == "-s" || a == "--save" {
+                i += 1u64
+                if i >= args.len() {
+                    opts.error = "option $a needs a path"
+                    return opts
+                }
+                opts.save = args[i].clone()
+            } else if a == "--region" {
+                i += 1u64
+                if i >= args.len() {
+                    opts.error = "option --region needs X,Y,W,H"
+                    return opts
+                }
+                match parse_region(args[i]) {
+                    .Some(r) => opts.area = .Some(r),
+                    .None => { opts.error = "invalid region (expected X,Y,W,H): ${args[i]}"; return opts },
+                }
+            } else if a == "--fps" {
+                i += 1u64
+                if i >= args.len() {
+                    opts.error = "option --fps needs a value"
+                    return opts
+                }
+                match parse_u64_arg(args[i]) {
+                    .Some(n) if n >= 1 && n <= 60 => {
+                        opts.fps = n
+                        opts.fps_set = true
+                    },
+                    _ => { opts.error = "invalid fps: ${args[i]} (1-60)"; return opts },
+                }
+            } else if a == "--duration" {
+                i += 1u64
+                if i >= args.len() {
+                    opts.error = "option --duration needs seconds"
+                    return opts
+                }
+                match parse_u64_arg(args[i]) {
+                    .Some(n) => {
+                        opts.duration = n
+                        opts.duration_set = true
+                    },
+                    .None => { opts.error = "invalid duration: ${args[i]}"; return opts },
+                }
+            } else if a.starts_with("--delay=") {
+                let v = a["--delay=".len()..]
+                match parse_u64_arg(v) {
+                    .Some(n) => opts.delay = n,
+                    .None => { opts.error = "invalid delay: $v"; return opts },
+                }
+            } else if a.starts_with("--save=") {
+                opts.save = a["--save=".len()..].clone()
+            } else if a.starts_with("--region=") {
+                let v = a["--region=".len()..]
+                match parse_region(v) {
+                    .Some(r) => opts.area = .Some(r),
+                    .None => { opts.error = "invalid region (expected X,Y,W,H): $v"; return opts },
+                }
+            } else if a.starts_with("--fps=") {
+                let v = a["--fps=".len()..]
+                match parse_u64_arg(v) {
+                    .Some(n) if n >= 1 && n <= 60 => {
+                        opts.fps = n
+                        opts.fps_set = true
+                    },
+                    _ => { opts.error = "invalid fps: $v (1-60)"; return opts },
+                }
+            } else if a.starts_with("--duration=") {
+                let v = a["--duration=".len()..]
+                match parse_u64_arg(v) {
+                    .Some(n) => {
+                        opts.duration = n
+                        opts.duration_set = true
+                    },
+                    .None => { opts.error = "invalid duration: $v"; return opts },
+                }
+            } else {
+                opts.error = "unknown option: $a"
                 return opts
             }
-            match parse_u64_arg(args[i]) {
-                .Some(n) => opts.delay = n,
-                .None => { opts.error = "invalid delay: ${args[i]}"; return opts },
-            }
-        } else if a == "-s" || a == "--save" {
-            i += 1u64
-            if i >= args.len() {
-                opts.error = "option $a needs a path"
-                return opts
-            }
-            opts.save = args[i].clone()
-        } else if a == "--region" {
-            i += 1u64
-            if i >= args.len() {
-                opts.error = "option --region needs X,Y,W,H"
-                return opts
-            }
-            match parse_region(args[i]) {
-                .Some(r) => opts.area = .Some(r),
-                .None => { opts.error = "invalid region (expected X,Y,W,H): ${args[i]}"; return opts },
-            }
-        } else if a == "--fps" {
-            i += 1u64
-            if i >= args.len() {
-                opts.error = "option --fps needs a value"
-                return opts
-            }
-            match parse_u64_arg(args[i]) {
-                .Some(n) if n >= 1 && n <= 60 => opts.fps = n,
-                _ => { opts.error = "invalid fps: ${args[i]} (1-60)"; return opts },
-            }
-        } else if a == "--duration" {
-            i += 1u64
-            if i >= args.len() {
-                opts.error = "option --duration needs seconds"
-                return opts
-            }
-            match parse_u64_arg(args[i]) {
-                .Some(n) => opts.duration = n,
-                .None => { opts.error = "invalid duration: ${args[i]}"; return opts },
-            }
-        } else if a.starts_with("--delay=") {
-            let v = a["--delay=".len()..]
-            match parse_u64_arg(v) {
-                .Some(n) => opts.delay = n,
-                .None => { opts.error = "invalid delay: $v"; return opts },
-            }
-        } else if a.starts_with("--save=") {
-            opts.save = a["--save=".len()..].clone()
-        } else if a.starts_with("--region=") {
-            let v = a["--region=".len()..]
-            match parse_region(v) {
-                .Some(r) => opts.area = .Some(r),
-                .None => { opts.error = "invalid region (expected X,Y,W,H): $v"; return opts },
-            }
-        } else if a.starts_with("--fps=") {
-            let v = a["--fps=".len()..]
-            match parse_u64_arg(v) {
-                .Some(n) if n >= 1 && n <= 60 => opts.fps = n,
-                _ => { opts.error = "invalid fps: $v (1-60)"; return opts },
-            }
-        } else if a.starts_with("--duration=") {
-            let v = a["--duration=".len()..]
-            match parse_u64_arg(v) {
-                .Some(n) => opts.duration = n,
-                .None => { opts.error = "invalid duration: $v"; return opts },
-            }
-        } else if a.starts_with("-") && a.len() > 1 {
-            opts.error = "unknown option: $a"
-            return opts
         } else if !command_set {
             match command_of(a) {
                 .Some(c) => {
@@ -275,5 +339,6 @@ pub fn parse_args(args: Vec<str>) -> Options {
         }
         i += 1u64
     }
+    opts.error = validate_options(opts)
     opts
 }
