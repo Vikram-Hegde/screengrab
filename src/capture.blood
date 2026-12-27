@@ -10,9 +10,24 @@ pub struct Screen {
     pub h: u64
 }
 
-/// Opens the display named by `$DISPLAY` and resolves the root window size.
-pub fn open_screen() -> Option<Screen> needs { X11 } {
+/// The screen layout ScreenGrab supports: 24-bit depth, TrueColor visual with
+/// BGRX channel masks (as promised in README.md). 16-bit and 30-bit layouts fail.
+pub const SCREEN_DEPTH: i32 = 24
+pub const MASK_BGRX_RED: u64 = 0x00ff_0000u64
+pub const MASK_BGRX_GREEN: u64 = 0x0000_ff00u64
+pub const MASK_BGRX_BLUE: u64 = 0x0000_00ffu64
+
+/// True when the default visual matches ScreenGrab's supported layout.
+pub fn display_format_ok(depth: i32, visual_class: i32, red_mask: u64, green_mask: u64, blue_mask: u64) -> bool {
+    depth == SCREEN_DEPTH && visual_class == CLASS_TRUE_COLOR
+        && red_mask == MASK_BGRX_RED && green_mask == MASK_BGRX_GREEN && blue_mask == MASK_BGRX_BLUE
+}
+
+/// Opens the display named by `$DISPLAY`, validates its format and resolves the
+/// root window size.
+pub fn open_screen() -> Option<Screen> needs { X11, std.Unsafe } {
     let .Some(d) = X11.open(.None) else { return .None }
+    install_error_handler()
     let scr = X11.default_screen(d)
     let w = X11.display_width(d, scr)
     let h = X11.display_height(d, scr)
@@ -20,16 +35,70 @@ pub fn open_screen() -> Option<Screen> needs { X11 } {
         let _ = X11.close(d)
         return .None
     }
+    let vi = default_visual_info(d, scr)
+    if !display_format_ok(X11.default_depth(d, scr), vi.class, vi.red_mask, vi.green_mask, vi.blue_mask) {
+        let _ = X11.close(d)
+        return .None
+    }
     .Some(Screen { d, root: X11.root_window(d, scr), w: w.to_u64(), h: h.to_u64() })
+}
+
+/// True when an `XImage` header describes a 32-bit LSB-first BGRX buffer that is
+/// safe to read for `w` x `h` pixels.
+pub fn ximage_header_ok(bpp: i32, byte_order: i32, red_mask: u64, green_mask: u64, blue_mask: u64, data: u64, stride: i64, w: u64, h: u64) -> bool {
+    if data == 0u64 || w == 0u64 || h == 0u64 {
+        return false
+    }
+    if bpp != 32 || byte_order != LSB_FIRST {
+        return false
+    }
+    if red_mask != MASK_BGRX_RED || green_mask != MASK_BGRX_GREEN || blue_mask != MASK_BGRX_BLUE {
+        return false
+    }
+    // Each row must hold w 32-bit pixels; a shorter stride would read past the row.
+    stride > 0 && (stride.to_u64() / 4u64) >= w
+}
+
+/// Clamps a requested capture rectangle to the root window; `.None` when empty.
+pub fn clamp_capture_rect(x: i64, y: i64, w: i64, h: i64, screen_w: i64, screen_h: i64) -> Option<Rect> {
+    if w <= 0 || h <= 0 || screen_w <= 0 || screen_h <= 0 {
+        return .None
+    }
+    // Clip the left/top overhang without overflowing on extreme coordinates.
+    let rem_w = if x < 0 { w + x } else { w }
+    let rem_h = if y < 0 { h + y } else { h }
+    if rem_w <= 0 || rem_h <= 0 {
+        return .None
+    }
+    let x1 = i64_max(x, 0)
+    let y1 = i64_max(y, 0)
+    if x1 >= screen_w || y1 >= screen_h {
+        return .None
+    }
+    let cw = i64_min(rem_w, screen_w - x1)
+    let ch = i64_min(rem_h, screen_h - y1)
+    if cw <= 0 || ch <= 0 {
+        return .None
+    }
+    .Some(Rect.new(x1, y1, cw, ch))
 }
 
 /// Copies a 32-bit BGRX `XImage` into a BGRA bitmap and destroys the image.
 fn bitmap_from_ximage(img: XImageHandle, w: u64, h: u64) -> Option<Bitmap> needs { X11, std.Unsafe } {
     let hdr = std.ffi.Ptr<XImageHdr>.from_raw(img.raw).read()
     let stride = hdr.bytes_per_line.to_u64()
-    let ok = hdr.bits_per_pixel == 32 && hdr.byte_order == 0 && hdr.red_mask == 0x00ff_0000u64
-        && hdr.green_mask == 0x0000_ff00u64 && hdr.blue_mask == 0x0000_00ffu64
-    if !ok {
+    let ok = ximage_header_ok(
+        hdr.bits_per_pixel,
+        hdr.byte_order,
+        hdr.red_mask,
+        hdr.green_mask,
+        hdr.blue_mask,
+        hdr.data,
+        hdr.bytes_per_line.to_i64(),
+        w,
+        h,
+    )
+    if !ok || hdr.width.to_u64() != w || hdr.height.to_u64() != h {
         let _ = X11.destroy_image(img)
         return .None
     }
@@ -50,11 +119,14 @@ fn bitmap_from_ximage(img: XImageHandle, w: u64, h: u64) -> Option<Bitmap> needs
     .Some(Bitmap { w, h, px: out_px })
 }
 
-/// Grabs a rectangle of the root window as a BGRA bitmap.
+/// Grabs a rectangle of the root window as a BGRA bitmap, clamped to the screen.
 pub fn capture_area(d: Display, root: u64, x: i64, y: i64, w: u64, h: u64) -> Option<Bitmap> needs { X11, std.Unsafe } {
-    if w <= 0 || h <= 0 { return .None }
-    let .Some(img) = X11.get_image(d, root, x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32(), std.u64.MAX, ZPIXMAP) else { return .None }
-    bitmap_from_ximage(img, w, h)
+    let scr = X11.default_screen(d)
+    let sw = X11.display_width(d, scr).to_i64()
+    let sh = X11.display_height(d, scr).to_i64()
+    let .Some(r) = clamp_capture_rect(x, y, w.to_i64(), h.to_i64(), sw, sh) else { return .None }
+    let .Some(img) = X11.get_image(d, root, r.x.to_i32(), r.y.to_i32(), r.w.to_u64().to_u32(), r.h.to_u64().to_u32(), std.u64.MAX, ZPIXMAP) else { return .None }
+    bitmap_from_ximage(img, r.w.to_u64(), r.h.to_u64())
 }
 
 /// Grabs the entire root window.

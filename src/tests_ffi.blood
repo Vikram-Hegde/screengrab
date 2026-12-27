@@ -1,0 +1,106 @@
+/// Pure tests for the FFI layout helpers, key text conversion and the display
+/// format and capture clamping predicates.
+namespace screengrab
+
+priv fn expect_rect(o: Option<Rect>) -> Rect {
+    let .Some(r) = o else {
+        assert false
+        Rect.new(0, 0, 0, 0)
+    }
+    r
+}
+
+test "ffi struct layouts match the LP64 C ABI" {
+    assert std.mem.size_of<XComposeStatus>() == 16u64
+    assert std.mem.size_of<VisualInfo>() == 56u64
+    assert std.mem.size_of<XImageHdr>() == 80u64
+    assert std.mem.size_of<XineramaScreenInfo>() == 12u64
+}
+
+test "latin1_to_utf8 expands high bytes and keeps ascii" {
+    let ascii = latin1_to_utf8([65u8, 122u8, 48u8])
+    assert ascii.len() == 3u64
+    assert ascii[0] == 65u8 && ascii[1] == 122u8 && ascii[2] == 48u8
+    // é (0xE9) -> C3 A9
+    let e = latin1_to_utf8([0xe9u8])
+    assert e.len() == 2u64
+    assert e[0] == 0xc3u8 && e[1] == 0xa9u8
+    // 0x80 -> C2 80 and ÿ (0xFF) -> C3 BF
+    let b80 = latin1_to_utf8([0x80u8])
+    assert b80[0] == 0xc2u8 && b80[1] == 0x80u8
+    let ff = latin1_to_utf8([0xffu8])
+    assert ff[0] == 0xc3u8 && ff[1] == 0xbfu8
+    // Mixed input becomes valid UTF-8 text.
+    let s = std.text.from_utf8(latin1_to_utf8([0x63u8, 0x61u8, 0x66u8, 0xe9u8])) ?? ""
+    assert s == "café"
+    // Empty input stays empty.
+    assert latin1_to_utf8([]).len() == 0u64
+}
+
+test "display_format_ok accepts 24-bit TrueColor BGRX only" {
+    assert display_format_ok(24, CLASS_TRUE_COLOR, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64)
+    // 16-bit 5-6-5 layout.
+    assert !display_format_ok(16, CLASS_TRUE_COLOR, 0xf800u64, 0x07e0u64, 0x001fu64)
+    // 30-bit 10-10-10 layout.
+    assert !display_format_ok(30, CLASS_TRUE_COLOR, 0x3ff0_0000u64, 0x000f_fc00u64, 0x0000_03ffu64)
+    // DirectColor (5) is not TrueColor.
+    assert !display_format_ok(24, 5, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64)
+    // Red and blue masks swapped.
+    assert !display_format_ok(24, CLASS_TRUE_COLOR, 0x0000_00ffu64, 0x0000_ff00u64, 0x00ff_0000u64)
+}
+
+test "ximage_header_ok guards empty, mismatched and short buffers" {
+    let ok = ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 4096, 16, 4)
+    assert ok
+    // Null pixel pointer.
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0u64, 4096, 16, 4)
+    // Stride shorter than a row (16 px need 64 bytes).
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 60, 16, 4)
+    // Exactly one row of stride is enough.
+    assert ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 64, 16, 4)
+    // 16 bpp and MSB-first are refused.
+    assert !ximage_header_ok(16, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 4096, 16, 4)
+    assert !ximage_header_ok(32, 1, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 4096, 16, 4)
+    // A zero blue mask is not BGRX.
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0u64, 0x1000u64, 4096, 16, 4)
+    // Empty geometry and negative strides are refused.
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 4096, 0, 4)
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, 4096, 16, 0)
+    assert !ximage_header_ok(32, LSB_FIRST, 0x00ff_0000u64, 0x0000_ff00u64, 0x0000_00ffu64, 0x1000u64, -1, 16, 4)
+}
+
+test "clamp_capture_rect clips to the root window" {
+    let full = expect_rect(clamp_capture_rect(10, 20, 100, 50, 1920, 1080))
+    assert full.x == 10 && full.y == 20 && full.w == 100 && full.h == 50
+    // Hanging off the right and bottom edges.
+    let edge = expect_rect(clamp_capture_rect(1900, 1070, 100, 50, 1920, 1080))
+    assert edge.x == 1900 && edge.y == 1070 && edge.w == 20 && edge.h == 10
+    // Negative origin clips the left and top.
+    let neg = expect_rect(clamp_capture_rect(-30, -20, 100, 80, 1920, 1080))
+    assert neg.x == 0 && neg.y == 0 && neg.w == 70 && neg.h == 60
+    // Entirely outside or empty.
+    assert clamp_capture_rect(-200, 0, 100, 50, 1920, 1080) is .None
+    assert clamp_capture_rect(2000, 0, 100, 50, 1920, 1080) is .None
+    assert clamp_capture_rect(0, 0, 0, 50, 1920, 1080) is .None
+    assert clamp_capture_rect(0, 0, 100, 50, 0, 1080) is .None
+    // Huge extents do not overflow the arithmetic.
+    let huge = expect_rect(clamp_capture_rect(100, 100, std.i64.MAX, std.i64.MAX, 1920, 1080))
+    assert huge.w == 1820 && huge.h == 980
+    assert clamp_capture_rect(std.i64.MIN, std.i64.MIN, 10, 10, 1920, 1080) is .None
+    // A huge width starting inside the screen is clipped, not wrapped.
+    let wide = expect_rect(clamp_capture_rect(1910, 1075, std.i64.MAX, std.i64.MAX, 1920, 1080))
+    assert wide.w == 10 && wide.h == 5
+}
+
+test "pixel_buffer_matches checks w*h*4 without overflow" {
+    assert pixel_buffer_matches(6, 4, 96)
+    assert pixel_buffer_matches(0, 0, 0)
+    assert pixel_buffer_matches(0, 4, 0)
+    assert !pixel_buffer_matches(6, 4, 95)
+    assert !pixel_buffer_matches(6, 4, 100)
+    assert !pixel_buffer_matches(6, 0, 0 + 4)
+    assert !pixel_buffer_matches(2, 2, 6)
+    // Extreme dimensions don't overflow the check.
+    assert !pixel_buffer_matches(std.u64.MAX, std.u64.MAX, 0)
+    assert !pixel_buffer_matches(std.u64.MAX / 2u64, std.u64.MAX / 2u64, 96)
+}

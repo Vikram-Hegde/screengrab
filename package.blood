@@ -8,7 +8,7 @@ Package {
         symbols: [
             "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XDisplayWidth", "XDisplayHeight",
             "XRootWindow", "XDefaultDepth", "XDefaultVisual", "XGetImage", "XDestroyImage",
-            "XSync", "XFlush", "XPending", "XNextEvent", "XLookupString",
+            "XSync", "XFlush", "XPending", "XNextEvent", "XLookupString", "XSetErrorHandler",
             "XCreateWindow", "XChangeWindowAttributes", "XMapWindow", "XUnmapWindow",
             "XDestroyWindow", "XMoveWindow", "XRaiseWindow", "XSetInputFocus",
             "XCreateGC", "XFreeGC", "XCreateImage", "XPutImage",

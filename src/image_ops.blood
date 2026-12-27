@@ -114,12 +114,29 @@ pub fn Bitmap.duplicate(b: Bitmap) -> Bitmap {
     Bitmap { w: b.w, h: b.h, px: out }
 }
 
+/// True when `len` bytes is exactly `w` x `h` 32-bit pixels (overflow-safe).
+pub fn pixel_buffer_matches(w: u64, h: u64, len: u64) -> bool {
+    if len % 4u64 != 0u64 {
+        return false
+    }
+    let n = len / 4u64
+    if w == 0u64 || h == 0u64 {
+        return n == 0u64
+    }
+    n % w == 0u64 && n / w == h
+}
+
 /// Decodes PNG, JPEG, GIF, WebP, BMP, QOI or PPM bytes into a BGRA bitmap.
+/// `image.decode` yields straight (non-premultiplied) RGBA, which matches the
+/// straight BGRA `Bitmap` layout once red and blue are swapped.
 pub fn Bitmap.decode(bytes: [u8]) -> Bitmap fails { image.Error } {
     let img = image.decode(bytes, image.Caps.default())?
     let w = img.w.to_u64()
     let h = img.h.to_u64()
     let px: Vec<u8> = move img.pixels
+    if !pixel_buffer_matches(w, h, px.len()) {
+        fail .Malformed
+    }
     swap_rb(mut px)
     Bitmap { w, h, px }
 }

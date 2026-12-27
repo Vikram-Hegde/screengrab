@@ -21,12 +21,22 @@ pub struct Canvas {
 }
 
 pub fn Canvas.new(w: u32, h: u32) -> Canvas needs { Cr } {
-    let n = w.to_u64() * h.to_u64() * 4u64
+    // Cairo rejects empty surfaces on some paths; keep at least one pixel.
+    let cw = if w == 0u32 { 1u32 } else { w }
+    let ch = if h == 0u32 { 1u32 } else { h }
+    let n = cw.to_u64() * ch.to_u64() * 4u64
     let buf: Vec<u8> = Vec.filled(n, 0u8)
-    let stride = (w * 4u32).to_i32()
-    let surf = Cr.image_surface_for_data(mut buf.slice_mut(0, n), FORMAT_ARGB32, w.to_i32(), h.to_i32(), stride)
+    let stride = (cw * 4u32).to_i32()
+    let surf = Cr.image_surface_for_data(mut buf.slice_mut(0, n), FORMAT_ARGB32, cw.to_i32(), ch.to_i32(), stride)
     let cr = Cr.create(surf)
-    Canvas { w, h, buf, cr, surf }
+    if Cr.status(cr) != 0i32 {
+        // A failed surface leaves Cairo in a stuck error state; clean up rather
+        // than hand back a canvas that silently draws nothing.
+        Cr.destroy(cr)
+        Cr.surface_destroy(surf)
+        assert false
+    }
+    Canvas { w: cw, h: ch, buf, cr, surf }
 }
 
 /// Flushes Cairo drawing and releases the Cairo handles. The pixel buffer is

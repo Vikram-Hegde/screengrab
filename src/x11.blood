@@ -69,6 +69,31 @@ pub struct XImageHdr {
     pub blue_mask: u64
 }
 
+/// `XComposeStatus` (16 bytes on LP64: `char *compose_ptr` then `int chars_matched`
+/// plus tail padding). Only its layout matters: ScreenGrab passes NULL (`Option.None`)
+/// because compose status is unused.
+@repr(C)
+@derive(Copy)
+pub struct XComposeStatus {
+    pub compose_ptr: u64 = 0
+    pub chars_matched: i32 = 0
+}
+
+/// `Visual` (LP64 layout: `XExtData *ext_data`, `VisualID visualid`, `int class`,
+/// then the three channel masks, `bits_per_rgb` and `map_entries`).
+@repr(C)
+@derive(Copy)
+pub struct VisualInfo {
+    pub ext_data: u64 = 0
+    pub visualid: u64 = 0
+    pub class: i32 = 0
+    pub red_mask: u64 = 0
+    pub green_mask: u64 = 0
+    pub blue_mask: u64 = 0
+    pub bits_per_rgb: i32 = 0
+    pub map_entries: i32 = 0
+}
+
 /// Opaque `XineramaScreenInfo *` returned by `XineramaQueryScreens`.
 @derive(Copy)
 @repr(transparent)
@@ -146,6 +171,8 @@ pub struct WindowAttributes {
 pub const ZPIXMAP: i32 = 2
 pub const INPUT_OUTPUT: i32 = 1
 pub const IS_VIEWABLE: i32 = 2
+pub const CLASS_TRUE_COLOR: i32 = 4
+pub const LSB_FIRST: i32 = 0
 
 pub const CW_BACK_PIXEL: u64 = 1 << 1
 pub const CW_OVERRIDE_REDIRECT: u64 = 1 << 9
@@ -228,7 +255,8 @@ pub extern service X11 {
     fn flush(d: Display) -> i32 = "XFlush"
     fn pending(d: Display) -> i32 = "XPending"
     fn next_event(d: Display, mut ev: XEvent) -> i32 = "XNextEvent"
-    fn lookup_string(ev: XEvent, @ptr mut buf: [u8], buflen: i32, mut keysym: u64, mut status: i32) -> i32 = "XLookupString"
+    fn lookup_string(ev: XEvent, @ptr mut buf: [u8], buflen: i32, mut keysym: u64, status: Option<XComposeStatus>) -> i32 = "XLookupString"
+    fn set_error_handler(handler: fn(u64, u64) -> i32) -> u64 = "XSetErrorHandler"
     fn create_window(d: Display, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, depth: i32, class: i32, visual: u64, valuemask: u64, mut attrs: WindowAttrs) -> u64 = "XCreateWindow"
     fn change_attrs(d: Display, win: u64, valuemask: u64, attrs: WindowAttrs) -> i32 = "XChangeWindowAttributes"
     fn map_window(d: Display, win: u64) -> i32 = "XMapWindow"
@@ -237,7 +265,7 @@ pub extern service X11 {
     fn move_window(d: Display, win: u64, x: i32, y: i32) -> i32 = "XMoveWindow"
     fn raise_window(d: Display, win: u64) -> i32 = "XRaiseWindow"
     fn set_input_focus(d: Display, focus: u64, revert_to: i32, time: u64) -> i32 = "XSetInputFocus"
-    fn create_gc(d: Display, drawable: u64, valuemask: u64, @ptr values: [u64]) -> Gc = "XCreateGC"
+    fn create_gc(d: Display, drawable: u64, valuemask: u64, @ptr values: [u64]) -> Option<Gc> = "XCreateGC"
     fn free_gc(d: Display, gc: Gc) -> i32 = "XFreeGC"
     fn create_image(d: Display, visual: Visual, depth: u32, format: i32, offset: i32, @ptr mut data: [u8], w: u32, h: u32, bitmap_pad: i32, bytes_per_line: i32) -> Option<XImageHandle> = "XCreateImage"
     fn put_image(d: Display, drawable: u64, gc: Gc, img: XImageHandle, src_x: i32, src_y: i32, dst_x: i32, dst_y: i32, w: u32, h: u32) -> i32 = "XPutImage"
@@ -250,6 +278,7 @@ pub extern service X11 {
     fn ungrab_keyboard(d: Display, time: u64) -> i32 = "XUngrabKeyboard"
     fn query_tree(d: Display, win: u64, mut root: u64, mut parent: u64, mut children: ChildList, mut nchildren: u32) -> i32 = "XQueryTree"
     fn free(data: ChildList) -> i32 = "XFree"
+    fn free_image_struct(img: XImageHandle) -> i32 = "XFree"
     fn get_window_attributes(d: Display, win: u64, mut attrs: WindowAttributes) -> i32 = "XGetWindowAttributes"
     fn translate_coordinates(d: Display, src: u64, dest: u64, src_x: i32, src_y: i32, mut dest_x: i32, mut dest_y: i32, mut child: u64) -> i32 = "XTranslateCoordinates"
     fn query_pointer(d: Display, win: u64, mut root_ret: u64, mut child_ret: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer"
@@ -309,10 +338,6 @@ pub fn ev_window(ev: XEvent) -> u64 {
     ev.w[4]
 }
 
-fn s32(w: u64) -> i32 {
-    lo32(w).to_i32()
-}
-
 // ---------------------------------------------------------------------------
 // Convenience helpers over the raw service.
 // ---------------------------------------------------------------------------
@@ -324,17 +349,46 @@ pub struct KeyInput {
     pub text: str
 }
 
+/// Converts Latin-1 bytes (what `XLookupString` returns) to UTF-8.
+pub fn latin1_to_utf8(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push(b)
+        } else {
+            out.push(0xc0u8 | (b >> 6u8))
+            out.push(0x80u8 | (b & 0x3fu8))
+        }
+    }
+    out
+}
+
 pub fn lookup_key(ev: XEvent) -> KeyInput needs { X11 } {
     let buf: Vec<u8> = Vec.filled(32u64, 0u8)
     let keysym: u64 = 0
-    let status: i32 = 0
-    let n = X11.lookup_string(ev, mut buf.slice_mut(0, 32), 31, mut keysym, mut status)
+    let n = X11.lookup_string(ev, mut buf.slice_mut(0, 32), 31, mut keysym, .None)
     let text = if n > 0 {
-        std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+        // XLookupString yields Latin-1 bytes; the Text tool needs UTF-8 so
+        // accented characters such as é (0xE9) survive.
+        std.text.from_utf8(latin1_to_utf8(buf.slice(0, n.to_u64()))) ?? ""
     } else {
         ""
     }
     KeyInput { keysym, nbytes: n, text }
+}
+
+/// X error handler: receives `(Display *, XErrorEvent *)`, ignores the error and
+/// returns 0 so Xlib does not terminate the process with `exit(1)`.
+fn x_error_handler(d: u64, ev: u64) -> i32 {
+    let _ = d
+    let _ = ev
+    0i32
+}
+
+/// Installs [[x_error_handler]] for the process. Call once after opening a display.
+pub fn install_error_handler() needs { X11 } {
+    let _ = X11.set_error_handler(x_error_handler)
 }
 
 /// Opens an override-redirect window at (x, y) on the default screen.
@@ -351,17 +405,41 @@ pub fn open_window(
     let attrs = WindowAttrs { background_pixel: 0, event_mask, override_redirect: 1 }
     let mask = CW_BACK_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK
     let win = X11.create_window(d, root, x, y, w, h, 0, 0, INPUT_OUTPUT, 0, mask, mut attrs)
+    if win == 0u64 {
+        return 0u64
+    }
     let cur = X11.create_font_cursor(d, cursor_shape)
-    let _ = X11.define_cursor(d, win, cur)
-    let _ = X11.free_cursor(d, cur)
+    if cur.raw != 0u64 {
+        let _ = X11.define_cursor(d, win, cur)
+        let _ = X11.free_cursor(d, cur)
+    }
     let _ = X11.map_window(d, win)
     win
 }
 
-pub fn set_cursor(d: Display, win: u64, shape: u32) -> Cursor needs { X11 } {
+/// Sets the pointer shape on `win`. The temporary cursor is freed right after
+/// `XDefineCursor`: the X server keeps it alive while the window references it.
+pub fn set_cursor(d: Display, win: u64, shape: u32) needs { X11 } {
     let cur = X11.create_font_cursor(d, shape)
+    if cur.raw == 0u64 {
+        return
+    }
     let _ = X11.define_cursor(d, win, cur)
-    cur
+    let _ = X11.free_cursor(d, cur)
+}
+
+/// Reads the default visual's class and channel masks for `screen`.
+pub fn default_visual_info(d: Display, screen: i32) -> VisualInfo needs { X11, std.Unsafe } {
+    let vis = X11.default_visual(d, screen)
+    std.ffi.Ptr<VisualInfo>.from_raw(vis.raw).read()
+}
+
+/// Destroys an `XImage` struct without freeing its `data` buffer, which is owned
+/// by the caller (here, a Blood canvas). XDestroyImage would `free` the data, so
+/// the struct is released with `XFree` alone (`XCreateImage` malloc'd it); the
+/// canvas keeps its buffer and no double-free happens.
+pub fn destroy_image_keep_buffer(img: XImageHandle) needs { X11 } {
+    let _ = X11.free_image_struct(img)
 }
 
 /// One mapped top-level window of the root window.
@@ -431,11 +509,6 @@ pub fn window_bounds(d: Display, root: u64, win: u64) -> Option<(i32, i32, i32, 
     let child: u64 = 0
     let _ = X11.translate_coordinates(d, win, root, 0, 0, mut rx, mut ry, mut child)
     .Some((rx, ry, attrs.width, attrs.height))
-}
-
-/// Keeps the unused s32 helper meaningful to the checker when fields move.
-pub fn s32_for_test(w: u64) -> i32 {
-    s32(w)
 }
 
 
