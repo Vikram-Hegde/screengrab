@@ -1,0 +1,425 @@
+/// Fullscreen selection overlay: frozen dimmed desktop, drag to select an area,
+/// click a window to capture it, Tab toggles window mode, F grabs the whole
+/// screen. Releasing a drag opens the annotation editor immediately (no extra
+/// confirmation key). A pixel loupe, live size badge, mode chip and shortcut
+/// help card keep the overlay self-explanatory.
+namespace screengrab
+
+@derive(Copy, Eq)
+pub enum SelectMode {
+    Area
+    Window
+}
+
+pub struct SelectOutcome {
+    pub area: Rect
+    pub shot: Bitmap
+}
+
+/// Everything the renderer needs to draw one overlay frame.
+@derive(Copy)
+priv struct SelectView {
+    cur_x: i64
+    cur_y: i64
+    press_x: i64
+    press_y: i64
+    dragging: bool
+    hover: Option<Rect>
+    mode: SelectMode
+    help: bool
+    /// Monitor under the pointer when the overlay opened: hints and the help
+    /// card are drawn there rather than centred on the whole X root.
+    ui: Rect
+}
+
+fn badge(mut c: Canvas, cx: f64, top: f64, text: str) needs { Cr } {
+    let tw = c.text_width(13.0, text, true)
+    let pw = tw + 20.0
+    let x = clampf(cx - pw / 2.0, 8.0, f64_max(c.w.to_f64() - pw - 8.0, 8.0))
+    let y = clampf(top, 8.0, f64_max(c.h.to_f64() - 40.0, 8.0))
+    c.fill_round_rect(x, y, pw, 26.0, 8.0, color_ink(), 0.93)
+    c.stroke_round_rect(x + 0.5, y + 0.5, pw - 1.0, 25.0, 8.0, 1.0, color_white(), 0.14)
+    c.text_mid_centered(x + pw / 2.0, y + 13.0, 13.0, text, color_white(), 0.97, true)
+}
+
+fn hint_pill(mut c: Canvas, text: str, ui: Rect) needs { Cr } {
+    let tw = c.text_width(13.0, text, false)
+    let pw = f64_min(tw + 30.0, ui.w.to_f64() - 16.0)
+    let lo = ui.x.to_f64() + 8.0
+    let hi = f64_max(ui.right().to_f64() - pw - 8.0, lo)
+    let x = clampf(ui.x.to_f64() + ui.w.to_f64() / 2.0 - pw / 2.0, lo, hi)
+    let top = ui.y.to_f64() + 14.0
+    c.fill_round_rect(x, top, pw, 32.0, 10.0, color_ink(), 0.9)
+    c.stroke_round_rect(x + 0.5, top + 0.5, pw - 1.0, 31.0, 10.0, 1.0, color_white(), 0.12)
+    c.text_mid_centered(x + pw / 2.0, top + 16.0, 13.0, text, color_white(), 0.94, false)
+}
+
+fn size_label(r: Rect) -> str {
+    "${r.w} × ${r.h}"
+}
+
+fn help_head_s(mut c: Canvas, x: f64, y: f64, text: str) needs { Cr } {
+    c.text(x, y, 11.0, text, color_white(), 0.45, true)
+}
+
+fn help_row_s(mut c: Canvas, x: f64, y: f64, key: str, desc: str) needs { Cr } {
+    c.text(x, y, 13.0, key, color_white(), 0.94, true)
+    c.text(x + 204.0, y, 13.0, desc, color_white(), 0.66, false)
+}
+
+/// Help card shown while `?` / `F1` is toggled on in the selection overlay.
+fn draw_select_help(mut c: Canvas, wf: f64, hf: f64, ui: Rect) needs { Cr } {
+    let cw = 640.0
+    let ch = 364.0
+    let x = ui.x.to_f64() + f64_max((ui.w.to_f64() - cw) / 2.0, 8.0)
+    let y = ui.y.to_f64() + f64_max((ui.h.to_f64() - ch) / 2.0, 8.0)
+    c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.55)
+    c.fill_round_rect(x + 2.0, y + 8.0, cw, ch, 18.0, color_black(), 0.30)
+    c.fill_round_rect(x, y, cw, ch, 16.0, color_ink(), 0.988)
+    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 16.0, 1.0, color_white(), 0.14)
+    c.text(x + 28.0, y + 42.0, 19.0, "Selection shortcuts", color_white(), 0.97, true)
+    let kx = x + 32.0
+    help_head_s(mut c, kx, y + 76.0, "MOUSE")
+    help_row_s(mut c, kx, y + 100.0, "Drag", "Select an area — release opens the editor")
+    help_row_s(mut c, kx, y + 123.0, "Click a window", "Capture that window right away")
+    help_row_s(mut c, kx, y + 146.0, "Hover a window", "Highlight it (Enter captures it)")
+    help_head_s(mut c, kx, y + 180.0, "KEYBOARD")
+    help_row_s(mut c, kx, y + 204.0, "Tab", "Toggle area / window mode")
+    help_row_s(mut c, kx, y + 227.0, "Enter", "Capture the hovered window")
+    help_row_s(mut c, kx, y + 250.0, "F", "Capture the whole screen immediately")
+    help_row_s(mut c, kx, y + 273.0, "Esc / right-click", "Cancel")
+    help_row_s(mut c, kx, y + 296.0, "?  or  F1", "Toggle this help")
+    help_row_s(mut c, kx, y + 319.0, "Resize / move area", "After release, use Select (V) in the editor")
+}
+
+fn render_select(
+    mut c: Canvas,
+    shot: Bitmap,
+    v: SelectView,
+    hint_area: str,
+    hint_window: str,
+) needs { Cr } {
+    let wf = c.w.to_f64()
+    let hf = c.h.to_f64()
+    let full = Rect.new(0, 0, c.w.to_i64(), c.h.to_i64())
+
+    // Frozen desktop, dimmed.
+    c.draw_bitmap(shot, 0.0, 0.0, 1.0)
+    c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.56)
+
+    if !v.dragging {
+        c.line(v.cur_x.to_f64(), 0.0, v.cur_x.to_f64(), hf, 1.0, color_white(), 0.20)
+        c.line(0.0, v.cur_y.to_f64(), wf, v.cur_y.to_f64(), 1.0, color_white(), 0.20)
+        match v.hover {
+            .Some(hr) => {
+                if !hr.is_empty() {
+                    let fill_a = if v.mode is .Window { 0.12 } else { 0.05 }
+                    c.fill_round_rect(hr.x.to_f64(), hr.y.to_f64(), hr.w.to_f64(), hr.h.to_f64(), 4.0, color_blue(), fill_a)
+                    c.stroke_round_rect(hr.x.to_f64() + 0.75, hr.y.to_f64() + 0.75, hr.w.to_f64() - 1.5, hr.h.to_f64() - 1.5, 4.0, 2.0, color_blue(), if v.mode is .Window { 0.98 } else { 0.62 })
+                    badge(mut c, hr.x.to_f64() + hr.w.to_f64() / 2.0, hr.y.to_f64() - 34.0, size_label(hr))
+                }
+            },
+            .None => {}
+        }
+    }
+
+    // Selection being dragged.
+    if v.dragging {
+        let sel = Rect.from_points(v.press_x, v.press_y, v.cur_x, v.cur_y).intersect(full)
+        if !sel.is_empty() {
+            c.draw_bitmap_region(shot, sel, sel.x.to_f64(), sel.y.to_f64(), 1.0)
+            let x = sel.x.to_f64()
+            let y = sel.y.to_f64()
+            let sw = sel.w.to_f64()
+            let sh = sel.h.to_f64()
+            c.stroke_rect(x - 0.5, y - 0.5, sw + 1.0, sh + 1.0, 1.5, color_blue(), 0.95)
+            c.stroke_rect(x + 0.75, y + 0.75, sw - 1.5, sh - 1.5, 1.5, color_white(), 0.95)
+            let hs = 5.0
+            let corners: [Point; 4] = [
+                Point { x, y },
+                Point { x: x + sw, y },
+                Point { x, y: y + sh },
+                Point { x: x + sw, y: y + sh },
+            ]
+            for p in corners {
+                c.fill_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, color_white(), 1.0)
+                c.stroke_round_rect(p.x - hs, p.y - hs, hs * 2.0, hs * 2.0, 2.0, 1.5, color_blue(), 1.0)
+            }
+            badge(mut c, x + sw / 2.0, y - 34.0, size_label(sel))
+        }
+    }
+
+    // Pixel loupe near the cursor.
+    if c.w >= 420 && c.h >= 340 {
+        let src_w: i64 = 21
+        let zoom = 6.0
+        let inner = src_w.to_f64() * zoom
+        let panel = inner + 8.0
+        let lx = v.cur_x.to_f64() + 24.0
+        let ly = v.cur_y.to_f64() + 24.0
+        if lx + panel > wf - 8.0 { lx = v.cur_x.to_f64() - 24.0 - panel }
+        if ly + panel + 24.0 > hf - 8.0 { ly = v.cur_y.to_f64() - 24.0 - panel - 24.0 }
+        let lx = f64_max(lx, 8.0)
+        let ly = f64_max(ly, 8.0)
+        let hw = src_w / 2
+        let sx = i64_min(i64_max(v.cur_x - hw, 0), c.w.to_i64() - src_w)
+        let sy = i64_min(i64_max(v.cur_y - hw, 0), c.h.to_i64() - src_w)
+        let src = Rect.new(sx, sy, src_w, src_w)
+        c.fill_round_rect(lx, ly, panel, panel + 24.0, 10.0, color_ink(), 0.94)
+        c.stroke_round_rect(lx + 0.5, ly + 0.5, panel - 1.0, panel + 23.0, 10.0, 1.0, color_white(), 0.18)
+        c.save()
+        c.clip_rect(lx + 4.0, ly + 4.0, inner, inner)
+        c.draw_zoomed(shot, src, lx + 4.0, ly + 4.0, zoom)
+        let cxp = lx + 4.0 + (v.cur_x - sx).to_f64() * zoom + zoom / 2.0
+        let cyp = ly + 4.0 + (v.cur_y - sy).to_f64() * zoom + zoom / 2.0
+        c.line(cxp, ly + 4.0, cxp, ly + 4.0 + inner, 1.0, color_white(), 0.55)
+        c.line(lx + 4.0, cyp, lx + 4.0 + inner, cyp, 1.0, color_white(), 0.55)
+        c.stroke_rect(cxp - zoom / 2.0, cyp - zoom / 2.0, zoom, zoom, 1.0, color_blue(), 0.95)
+        c.restore()
+        c.text_mid_centered(lx + panel / 2.0, ly + panel + 12.0, 11.0, "${v.cur_x}, ${v.cur_y}", color_white(), 0.9, false)
+    }
+
+    // Mode chip + hint, placed on the monitor that was active when opening.
+    if !v.help {
+        let hint = if v.mode is .Window { hint_window } else { hint_area }
+        hint_pill(mut c, hint, v.ui)
+        let chip = if v.mode is .Window { "WINDOW" } else { "AREA" }
+        let cw = c.text_width(11.0, chip, true) + 20.0
+        let cx = v.ui.x.to_f64() + 14.0
+        let cy = v.ui.y.to_f64() + 14.0
+        c.fill_round_rect(cx, cy, cw, 26.0, 8.0, color_ink(), 0.9)
+        if v.mode is .Window {
+            c.stroke_round_rect(cx + 0.5, cy + 0.5, cw - 1.0, 25.0, 8.0, 1.0, color_blue(), 0.9)
+        } else {
+            c.stroke_round_rect(cx + 0.5, cy + 0.5, cw - 1.0, 25.0, 8.0, 1.0, color_white(), 0.12)
+        }
+        c.text_mid_centered(cx + cw / 2.0, cy + 13.0, 11.0, chip, color_white(), 0.92, true)
+    }
+
+    if v.help {
+        draw_select_help(mut c, wf, hf, v.ui)
+    }
+}
+
+/// Runs the selection overlay and returns the chosen rectangle together with
+/// the untouched full-screen capture. `None` means the user cancelled.
+pub fn select_region(
+    screen: Screen,
+    move shot: Bitmap,
+    initial_mode: SelectMode,
+    hint_area: str,
+    hint_window: str,
+) -> Option<SelectOutcome> needs { X11, Cr, std.Unsafe, std.sys.Clock } {
+    let d = screen.d
+    let w = screen.w.to_u32()
+    let h = screen.h.to_u32()
+    let wf = screen.w.to_i64()
+    let hf = screen.h.to_i64()
+    let .Some(ws) = AppWindow.open(d, screen.root, 0, 0, w, h, KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK, XC_CROSSHAIR) else { return .None }
+    let _ = X11.grab_pointer(d, ws.win, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
+    let _ = X11.grab_keyboard(d, ws.win, 0, 1, 1, 0)
+    let _ = X11.set_input_focus(d, ws.win, 1, 0)
+    let _ = X11.flush(d)
+
+    let wins = list_windows(d, screen.root)
+    let mons = monitors(d, wf, hf)
+    let (ptr_x, ptr_y) = pointer_xy(d, screen.root)
+    let ui = monitor_at(mons, ptr_x, ptr_y)
+    let mode = initial_mode
+    let cur_x = ptr_x
+    let cur_y = ptr_y
+    let press_x: i64 = 0
+    let press_y: i64 = 0
+    let dragging = false
+    let hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+    let show_help = false
+    let result: Option<Rect> = .None
+    let done = false
+    let dirty = true
+    let ev = XEvent {}
+    let full = Rect.new(0, 0, wf, hf)
+
+    while !done {
+        while X11.pending(d) > 0 {
+            let _ = X11.next_event(d, mut ev)
+            let typ = ev_type(ev)
+            if typ == EVENT_KEY_PRESS {
+                let key = lookup_key(ev)
+                let k = key.keysym
+                if show_help {
+                    show_help = false
+                    dirty = true
+                } else if k == KEY_ESCAPE {
+                    done = true
+                } else if k == KEY_TAB {
+                    mode = if mode is .Window { .Area } else { .Window }
+                    hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                    dirty = true
+                } else if k == 0x61u64 || k == 0x41u64 {
+                    mode = .Area
+                    dirty = true
+                } else if k == 0x77u64 || k == 0x57u64 {
+                    mode = .Window
+                    dirty = true
+                } else if k == 0x66u64 || k == 0x46u64 {
+                    result = .Some(full)
+                    done = true
+                } else if k == 0x3fu64 || k == KEY_F1 {
+                    show_help = true
+                    dirty = true
+                } else if k == KEY_RETURN {
+                    match hover {
+                        .Some(hr) => {
+                            result = .Some(hr)
+                            done = true
+                        },
+                        .None => {}
+                    }
+                }
+            } else if typ == EVENT_BUTTON_PRESS {
+                let btn = ev_button(ev)
+                let x = ev_x_root(ev)
+                let y = ev_y_root(ev)
+                cur_x = x
+                cur_y = y
+                if show_help {
+                    show_help = false
+                    dirty = true
+                } else if btn == BUTTON_RIGHT {
+                    done = true
+                } else if btn == BUTTON_LEFT {
+                    dragging = true
+                    press_x = x
+                    press_y = y
+                    hover = .None
+                    dirty = true
+                }
+            } else if typ == EVENT_BUTTON_RELEASE {
+                if ev_button(ev) == BUTTON_LEFT && dragging {
+                    cur_x = ev_x_root(ev)
+                    cur_y = ev_y_root(ev)
+                    dragging = false
+                    let moved = i64_abs(cur_x - press_x) + i64_abs(cur_y - press_y)
+                    if moved >= 4 {
+                        let dragged = Rect.from_points(press_x, press_y, cur_x, cur_y).intersect(full)
+                        let r = snap_selection_to_monitors(dragged, mons)
+                        if r.w >= 4 && r.h >= 4 {
+                            result = .Some(r)
+                            done = true
+                        }
+                        dirty = true
+                    } else {
+                        // Plain click captures the window under the cursor immediately.
+                        match pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons) {
+                            .Some(r) => {
+                                result = .Some(r)
+                                done = true
+                            },
+                            .None => {
+                                hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                                dirty = true
+                            },
+                        }
+                    }
+                }
+            } else if typ == EVENT_MOTION_NOTIFY {
+                cur_x = ev_x_root(ev)
+                cur_y = ev_y_root(ev)
+                if !dragging {
+                    hover = pick_window(wins, cur_x, cur_y, ws.win, screen.w, screen.h, mons)
+                }
+                dirty = true
+            } else if typ == EVENT_EXPOSE {
+                dirty = true
+            }
+        }
+        if done { break }
+
+        if dirty {
+            let view = SelectView {
+                cur_x,
+                cur_y,
+                press_x,
+                press_y,
+                dragging,
+                hover,
+                mode,
+                help: show_help,
+                ui,
+            }
+            render_select(mut ws.canvas, shot, view, hint_area, hint_window)
+            ws.present()
+            dirty = false
+        }
+        std.time.sleep(std.time.millis(4))
+    }
+
+    let _ = X11.ungrab_pointer(d, 0)
+    let _ = X11.ungrab_keyboard(d, 0)
+    let _ = X11.flush(d)
+    ws.close()
+    match result {
+        .Some(r) => .Some(SelectOutcome { area: r, shot }),
+        .None => .None,
+    }
+}
+
+/// Countdown card shown before a delayed capture. Returns false if the user
+/// cancels with Esc.
+pub fn countdown(screen: Screen, seconds: u64) -> bool needs { X11, Cr, std.Unsafe, std.sys.Clock } {
+    if seconds == 0 { return true }
+    let d = screen.d
+    let cw: u32 = 300
+    let ch: u32 = 248
+    let mons = monitors(d, screen.w.to_i64(), screen.h.to_i64())
+    let (ptr_x, ptr_y) = pointer_xy(d, screen.root)
+    let ui = monitor_at(mons, ptr_x, ptr_y)
+    let wx = (ui.x + (ui.w - cw.to_i64()) / 2).to_i32()
+    let wy = (ui.y + (ui.h - ch.to_i64()) / 2).to_i32()
+    let .Some(ws) = AppWindow.open(d, screen.root, wx, wy, cw, ch, KEY_PRESS_MASK | EXPOSURE_MASK, XC_LEFT_PTR) else { return true }
+    let _ = X11.raise_window(d, ws.win)
+    let _ = X11.grab_keyboard(d, ws.win, 0, 1, 1, 0)
+    let _ = X11.flush(d)
+    let remaining = seconds
+    let cancelled = false
+    let ev = XEvent {}
+    let started = std.time.wall_ns()
+    let dirty = true
+    while remaining > 0 {
+        while X11.pending(d) > 0 {
+            let _ = X11.next_event(d, mut ev)
+            let typ = ev_type(ev)
+            if typ == EVENT_KEY_PRESS {
+                let key = lookup_key(ev)
+                if key.keysym == KEY_ESCAPE {
+                    cancelled = true
+                    remaining = 0
+                }
+            } else if typ == EVENT_EXPOSE {
+                dirty = true
+            }
+        }
+        if cancelled { break }
+        let now = std.time.wall_ns()
+        if now - started >= 1_000_000_000i64 * ((seconds - remaining + 1u64).to_i64()) {
+            remaining -= 1u64
+            dirty = true
+        }
+        if dirty && remaining > 0 {
+            let wf = ws.canvas.w.to_f64()
+            let hf = ws.canvas.h.to_f64()
+            ws.canvas.clear(color_ink(), 1.0)
+            ws.canvas.stroke_round_rect(0.75, 0.75, wf - 1.5, hf - 1.5, 20.0, 1.5, color_white(), 0.16)
+            ws.canvas.text_mid_centered(wf / 2.0, 42.0, 13.0, "CAPTURING IN", color_white(), 0.66, true)
+            ws.canvas.text_mid_centered(wf / 2.0, 122.0, 96.0, std.text.show(remaining), color_white(), 1.0, true)
+            ws.canvas.text_mid_centered(wf / 2.0, 204.0, 13.0, "Press Esc to cancel", color_white(), 0.62, false)
+            ws.present()
+            dirty = false
+        }
+        std.time.sleep(std.time.millis(8))
+    }
+    let _ = X11.ungrab_keyboard(d, 0)
+    let _ = X11.flush(d)
+    ws.close()
+    !cancelled
+}

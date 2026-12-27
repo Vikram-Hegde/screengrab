@@ -1,0 +1,914 @@
+/// Pure and rendering tests for ScreenGrab.
+namespace screengrab
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+test "rect from_points normalizes both drag directions" {
+    let a = Rect.from_points(300, 400, 100, 150)
+    assert a.x == 100 && a.y == 150 && a.w == 200 && a.h == 250
+    let b = Rect.from_points(50, 60, 50, 60)
+    assert b.w == 0 && b.h == 0 && b.is_empty()
+}
+
+test "rect contains and intersect" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert r.contains(10, 20) && r.contains(109, 69)
+    assert !r.contains(110, 69) && !r.contains(10, 70)
+    let i = r.intersect(Rect.new(60, 0, 100, 100))
+    assert i.x == 60 && i.y == 20 && i.w == 50 && i.h == 50
+    let none = r.intersect(Rect.new(500, 500, 10, 10))
+    assert none.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+test "cli defaults to area capture" {
+    let o = parse_args([])
+    assert o.error.len() == 0
+    assert o.cmd is .Area
+    assert o.delay == 0 && !o.no_edit && !o.copy && !o.pin
+    assert o.fps == 30 && !o.gif && o.duration == 0
+}
+
+test "cli parses flags in any order" {
+    let o = parse_args(["--delay", "3", "full", "--save", "/tmp/x.png", "--no-edit", "--copy"])
+    assert o.error.len() == 0
+    assert o.cmd is .Full
+    assert o.delay == 3
+    assert o.save == "/tmp/x.png"
+    assert o.no_edit && o.copy
+}
+
+test "cli parses equals forms and region" {
+    let o = parse_args(["area", "--region=10,20,300,400", "--delay=5"])
+    assert o.error.len() == 0
+    assert o.delay == 5
+    let .Some(r) = o.area else { assert false; return }
+    assert r.x == 10 && r.y == 20 && r.w == 300 && r.h == 400
+}
+
+test "cli parses record and history and pin" {
+    let r = parse_args(["record", "--gif", "--fps", "12", "--duration", "4", "--save", "/tmp/cap.gif"])
+    assert r.error.len() == 0 && r.cmd is .Record
+    assert r.gif && r.fps == 12 && r.duration == 4 && r.save == "/tmp/cap.gif"
+    let h = parse_args(["history", "25"])
+    assert h.cmd is .History && h.history_n == 25
+    let p = parse_args(["pin", "/tmp/shot.png"])
+    assert p.cmd is .Pin && p.file == "/tmp/shot.png"
+    let p2 = parse_args(["pin"])
+    assert p2.cmd is .Pin && p2.file.len() == 0
+}
+
+test "cli reports bad input" {
+    assert parse_args(["--bogus"]).error.len() > 0
+    assert parse_args(["area", "--delay"]).error.len() > 0
+    assert parse_args(["area", "--delay", "soon"]).error.len() > 0
+    assert parse_args(["area", "--region", "1,2,3"]).error.len() > 0
+    assert parse_args(["area", "--region", "1,2,0,4"]).error.len() > 0
+    assert parse_args(["record", "--fps", "0"]).error.len() > 0
+    assert parse_args(["record", "--fps", "61"]).error.len() > 0
+    assert parse_args(["wat"]).error.len() > 0
+}
+
+test "cli help and version short-circuit" {
+    assert parse_args(["--help"]).cmd is .Help
+    assert parse_args(["area", "-h"]).cmd is .Help
+    assert parse_args(["-V"]).cmd is .Version
+    assert usage_text().contains("--region")
+    assert version_text().starts_with("screengrab")
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap and pixel helpers
+// ---------------------------------------------------------------------------
+
+fn test_bitmap_gradient(w: u64, h: u64) -> Bitmap {
+    let b = Bitmap.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            b.set_pixel(x.to_i64(), y.to_i64(), Rgba { r: (x * 16u64).to_u8(), g: (y * 16u64).to_u8(), b: 7u8, a: 255u8 })
+        }
+    }
+    b
+}
+
+test "bitmap pixel roundtrip ignores out-of-bounds writes" {
+    let b = Bitmap.new(4, 3)
+    b.set_pixel(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let p = b.get_pixel(2, 1)
+    assert p.r == 10 && p.g == 20 && p.b == 30 && p.a == 255
+    b.set_pixel(-1, 0, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    b.set_pixel(9, 9, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    assert b.get_pixel(0, 0).r == 0
+    // Stored as little-endian BGRA in memory.
+    assert b.px[0] == 30u8 || b.px[0] == 0u8
+    assert b.px[(1u64 * 4u64 + 2u64) * 4u64] == 30u8
+    assert b.px[(1u64 * 4u64 + 2u64) * 4u64 + 2u64] == 10u8
+}
+
+test "crop copies the requested window" {
+    let src = test_bitmap_gradient(8, 8)
+    let c = src.crop(Rect.new(2, 3, 4, 2))
+    assert c.w == 4 && c.h == 2
+    // (0,0) of crop is (2,3) of source.
+    let p = c.get_pixel(0, 0)
+    assert p.r == 32u8 && p.g == 48u8 && p.b == 7u8
+    let q = c.get_pixel(3, 1)
+    assert q.r == 80u8 && q.g == 64u8
+    // Clamped crop still produces the in-bounds part.
+    let edge = src.crop(Rect.new(6, 6, 10, 10))
+    assert edge.w == 2 && edge.h == 2
+}
+
+fn fill_test(mut b: Bitmap, r: Rect, c: Rgba) {
+    let q = r.intersect(b.bounds())
+    for y in q.y..q.bottom() {
+        for x in q.x..q.right() {
+            b.set_pixel(x, y, c)
+        }
+    }
+}
+
+test "test fill helper clamps to the bitmap" {
+    let b = Bitmap.new(6, 6)
+    let red = Rgba { r: 255, g: 0, b: 0, a: 255 }
+    fill_test(mut b, Rect.new(-2, -2, 5, 5), red)
+    assert b.get_pixel(0, 0).r == 255 && b.get_pixel(2, 2).r == 255
+    assert b.get_pixel(3, 0).r == 0 && b.get_pixel(0, 3).r == 0
+    assert b.px[(2u64 * 6u64 + 2u64) * 4u64] == 0u8
+    assert b.px[(2u64 * 6u64 + 2u64) * 4u64 + 2u64] == 255u8
+}
+
+
+test "pixelated_patch averages blocks and clamps to the source" {
+    // 4x4 with red = x + 4*y: 0..15.
+    let src = Bitmap.new(4, 4)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            src.set_pixel(x.to_i64(), y.to_i64(), Rgba { r: (x + 4u64 * y).to_u8(), g: 9u8, b: 8u8, a: 255u8 })
+        }
+    }
+    let p = src.pixelated_patch(Rect.new(0, 0, 4, 4), 2)
+    assert p.w == 4 && p.h == 4
+    // Top-left 2x2 block: (0+1+4+5)/4 = 2.
+    assert p.get_pixel(0, 0).r == 2u8
+    assert p.get_pixel(1, 1).r == 2u8
+    // Top-right block: (2+3+6+7)/4 = 4.
+    assert p.get_pixel(2, 0).r == 4u8 && p.get_pixel(3, 1).r == 4u8
+    // Bottom-right block: (10+11+14+15)/4 = 12.
+    assert p.get_pixel(3, 3).r == 12u8 && p.get_pixel(2, 2).r == 12u8
+    // Unaligned region clamps: (3,3) 3x3 from a 4x4 source is just 1 pixel.
+    let q = src.pixelated_patch(Rect.new(3, 3, 3, 3), 10)
+    assert q.w == 1 && q.h == 1 && q.get_pixel(0, 0).r == 15u8
+    let none = src.pixelated_patch(Rect.new(10, 10, 5, 5), 2)
+    assert none.w == 0 && none.h == 0
+}
+
+test "png encode and decode roundtrip opaque images" {
+    let src = test_bitmap_gradient(6, 4)
+    let png = src.duplicate().encode_png() ?? []
+    assert png.len() > 8
+    // PNG signature.
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    let back = Bitmap.decode(png) ?? Bitmap.new(0, 0)
+    assert back.w == 6 && back.h == 4
+    for y in 0..4i64 {
+        for x in 0..6i64 {
+            let a = src.get_pixel(x, y)
+            let b = back.get_pixel(x, y)
+            assert a.r == b.r && a.g == b.g && a.b == b.b && a.a == 255u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Annotations and tools
+// ---------------------------------------------------------------------------
+
+test "tool shortcuts are unique and cover all tools" {
+    let tools = all_tools()
+    assert tools.len() == 10
+    let seen: Vec<str> = []
+    let keys: Vec<u8> = []
+    for t in tools {
+        assert !seen.contains(t.name())
+        seen.push(t.name().clone())
+        assert !keys.contains(t.key_char())
+        keys.push(t.key_char())
+        assert t.shortcut().len() == 1
+    }
+    assert palette().len() == 8
+}
+
+test "shift constrains shapes and lines" {
+    let r = Annotation.make(.Rect, color_white(), 5.0)
+    r.x1 = 10.0; r.y1 = 20.0; r.x2 = 110.0; r.y2 = 50.0
+    constrain_draft(mut r, true)
+    assert (r.x2 - r.x1).abs() == 100.0 && (r.y2 - r.y1).abs() == 100.0
+    let e = Annotation.make(.Ellipse, color_white(), 5.0)
+    e.x1 = 100.0; e.y1 = 100.0; e.x2 = 70.0; e.y2 = 60.0
+    constrain_draft(mut e, true)
+    assert (e.x2 - e.x1).abs() == 40.0 && (e.y2 - e.y1).abs() == 40.0
+    // Horizontal snap.
+    let l = Annotation.make(.Line, color_white(), 5.0)
+    l.x1 = 0.0; l.y1 = 0.0; l.x2 = 100.0; l.y2 = 10.0
+    constrain_draft(mut l, true)
+    assert l.y2 == 0.0 && l.x2 == 100.0
+    // Vertical snap.
+    let v = Annotation.make(.Arrow, color_white(), 5.0)
+    v.x1 = 50.0; v.y1 = 50.0; v.x2 = 55.0; v.y2 = 0.0
+    constrain_draft(mut v, true)
+    assert v.x2 == 50.0 && v.y2 == 0.0
+    // Diagonal snap.
+    let d = Annotation.make(.Arrow, color_white(), 5.0)
+    d.x1 = 0.0; d.y1 = 0.0; d.x2 = 30.0; d.y2 = 40.0
+    constrain_draft(mut d, true)
+    assert d.x2 == 40.0 && d.y2 == 40.0
+    // Without shift nothing changes.
+    let n = Annotation.make(.Rect, color_white(), 5.0)
+    n.x1 = 0.0; n.y1 = 0.0; n.x2 = 30.0; n.y2 = 10.0
+    constrain_draft(mut n, false)
+    assert n.x2 == 30.0 && n.y2 == 10.0
+}
+
+test "annotation duplicate owns its points and text" {
+    let a = Annotation.make(.Pencil, color_white(), 3.0)
+    a.points.push(Point { x: 1.0, y: 2.0 })
+    a.text = "hi"
+    let b = a.duplicate()
+    b.points.push(Point { x: 5.0, y: 6.0 })
+    b.text = "bye"
+    assert a.points.len() == 1 && b.points.len() == 2
+    assert a.text == "hi" && b.text == "bye"
+    let snaps: Vec<Annotation> = []
+    snaps.push(a)
+    let copies = clone_annotations(snaps)
+    assert copies.len() == 1 && copies[0].points.len() == 1
+}
+
+test "max_number only counts Number annotations" {
+    let xs: Vec<Annotation> = []
+    assert max_number(xs) == 0
+    let a = Annotation.make(.Number, color_white(), 14.0)
+    a.number = 2u32
+    xs.push(a)
+    let b = Annotation.make(.Number, color_white(), 14.0)
+    b.number = 7u32
+    xs.push(b)
+    let c = Annotation.make(.Text, color_white(), 18.0)
+    c.number = 99u32
+    xs.push(c)
+    assert max_number(xs) == 7u32
+}
+
+// ---------------------------------------------------------------------------
+// Canvas + flatten (Cairo)
+// ---------------------------------------------------------------------------
+
+test "canvas paints shapes and measures text" {
+    provide { Cr } {
+        let c = Canvas.new(80, 60)
+        c.clear(color_white(), 1.0)
+        // White clears to opaque white (stored BGRA).
+        assert c.buf[0] == 255u8 && c.buf[1] == 255u8 && c.buf[2] == 255u8 && c.buf[3] == 255u8
+        c.fill_rect(10.0, 10.0, 20.0, 10.0, color_black(), 1.0)
+        let at = (12u64 * 80u64 + 12u64) * 4u64
+        assert c.buf[at] == 0u8 && c.buf[at + 3u64] == 255u8
+        let w = c.text_width(16.0, "Hello", true)
+        assert w > 20.0
+        let c2 = Canvas.new(40, 30)
+        c2.fill_round_rect(0.0, 0.0, 40.0, 30.0, 6.0, color_blue(), 1.0)
+        let b = c2.into_bitmap()
+        assert b.w == 40 && b.h == 30
+        // Rounded corners stay transparent, centre is blue (BGRA: high R, low B).
+        assert b.get_pixel(0, 0).a == 0u8
+        let mid = b.get_pixel(20, 15)
+        assert mid.b == 246u8 && mid.a == 255u8
+        c.release()
+    }
+}
+
+test "flatten draws stroke annotations onto the base image" {
+    provide { Cr } {
+        let base = Bitmap.new(60, 40)
+        fill_test(mut base, Rect.new(0, 0, 60, 40), Rgba { r: 200, g: 30, b: 30, a: 255 })
+        let xs: Vec<Annotation> = []
+        let r = Annotation.make(.Rect, color_blue(), 4.0)
+        r.x1 = 10.0; r.y1 = 10.0; r.x2 = 40.0; r.y2 = 28.0
+        xs.push(r)
+        let out = flatten(base, xs)
+        assert out.w == 60 && out.h == 40
+        // Somewhere on the top edge of the rectangle the red base became blue.
+        let hit_blue = 0u64
+        for x in 10..41u64 {
+            let p = out.get_pixel(x.to_i64(), 10)
+            if p.b > 150 && p.r < 140 { hit_blue += 1u64 }
+        }
+        assert hit_blue > 20
+        // Interior and far corner stay base red.
+        assert out.get_pixel(25, 19).r == 200u8 && out.get_pixel(25, 19).b == 30u8
+        assert out.get_pixel(58, 38).r == 200u8
+    }
+}
+
+test "flatten pixelates a censor region and leaves the rest alone" {
+    provide { Cr } {
+        let base = Bitmap.new(64, 32)
+        for y in 0..32u64 {
+            for x in 0..64u64 {
+                base.set_pixel(x.to_i64(), y.to_i64(), Rgba { r: (x * 4u64).to_u8(), g: 100u8, b: 50u8, a: 255u8 })
+            }
+        }
+        let xs: Vec<Annotation> = []
+        let censor = Annotation.make(.Censor, color_white(), 5.0)
+        censor.x1 = 8.0; censor.y1 = 8.0; censor.x2 = 36.0; censor.y2 = 24.0
+        xs.push(censor)
+        let out = flatten(base, xs)
+        // First 14px block: columns 8..22 of base: avg of x*4 for x=8..21 → 58.
+        let p0 = out.get_pixel(8, 8)
+        let p1 = out.get_pixel(15, 15)
+        assert p0.r == p1.r && p0.g == p1.g && p0.b == p1.b
+        assert p0.r != (8u64 * 4u64).to_u8()
+        assert out.get_pixel(2, 2).r == 8u8
+        assert out.get_pixel(60, 30).r == (60u64 * 4u64).to_u8()
+    }
+}
+
+test "flatten keeps drawing text and numbered markers" {
+    provide { Cr } {
+        let base = Bitmap.new(120, 48)
+        fill_test(mut base, Rect.new(0, 0, 120, 48), Rgba { r: 0, g: 0, b: 0, a: 255 })
+        let xs: Vec<Annotation> = []
+        let t = Annotation.make(.Text, color_white(), 20.0)
+        t.x1 = 4.0; t.y1 = 4.0; t.text = "Hi"
+        xs.push(t)
+        let n = Annotation.make(.Number, color_accent(), 14.0)
+        n.x1 = 90.0; n.y1 = 24.0; n.number = 1u32
+        xs.push(n)
+        let out = flatten(base, xs)
+        let white = 0u64
+        for y in 0..30u64 {
+            for x in 0..60u64 {
+                if out.get_pixel(x.to_i64(), y.to_i64()).r > 180 { white += 1u64 }
+            }
+        }
+        assert white > 15
+        let accent = out.get_pixel(90, 33)
+        assert accent.r > 200 && accent.g < 120
+    }
+}
+
+test "unique_path inserts the suffix before the extension" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bshot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = td.join("shot.png")?
+        std.sys.Fs.write(p, std.bytes.of_str("x"))?
+        let u = unique_path(p)
+        assert u.ends_with("-2.png")
+        assert !u.contains(".png-")
+        assert u != p
+        let g = td.join("rec.gif")?
+        std.sys.Fs.write(g, std.bytes.of_str("x"))?
+        let ug = unique_path(g)
+        assert ug.ends_with("-2.gif")
+        let fresh = td.join("fresh.png")?
+        assert unique_path(fresh) == fresh
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selection resizing / moving
+// ---------------------------------------------------------------------------
+
+test "selection handles sit on corners and edge midpoints" {
+    let r = Rect.new(100, 200, 200, 100)
+    let (x, y) = handle_point(r, .TL)
+    assert x == 100 && y == 200
+    let (x, y) = handle_point(r, .T)
+    assert x == 200 && y == 200
+    let (x, y) = handle_point(r, .TR)
+    assert x == 300 && y == 200
+    let (x, y) = handle_point(r, .R)
+    assert x == 300 && y == 250
+    let (x, y) = handle_point(r, .BR)
+    assert x == 300 && y == 300
+    let (x, y) = handle_point(r, .B)
+    assert x == 200 && y == 300
+    let (x, y) = handle_point(r, .BL)
+    assert x == 100 && y == 300
+    let (x, y) = handle_point(r, .L)
+    assert x == 100 && y == 250
+}
+
+test "hit_handle finds handles within slop and corners win" {
+    let r = Rect.new(100, 200, 200, 100)
+    assert hit_handle(r, 102, 198, 10) is .TL
+    assert hit_handle(r, 301, 251, 10) is .R
+    assert hit_handle(r, 200, 299, 10) is .B
+    assert hit_handle(r, 100, 250, 10) is .L
+    assert hit_handle(r, 200, 250, 10) is .None
+    // Small selection: corner check runs first where corner and edge overlap.
+    let small = Rect.new(50, 50, 12, 12)
+    assert hit_handle(small, 56, 50, 6) is .TL
+    assert hit_handle(small, 62, 50, 6) is .TR
+    assert hit_handle(small, 500, 500, 10) is .None
+    assert handle_cursor(.TL) == XC_TOP_LEFT_CORNER
+    assert handle_cursor(.None) == XC_LEFT_PTR
+}
+
+test "move_selection shifts and clamps inside screen bounds" {
+    let bounds = Rect.new(0, 0, 500, 400)
+    let r = Rect.new(100, 100, 120, 80)
+    let a = move_selection(r, 30, -20, bounds)
+    assert a.x == 130 && a.y == 80 && a.w == 120 && a.h == 80
+    let b = move_selection(r, -500, -500, bounds)
+    assert b.x == 0 && b.y == 0
+    let c = move_selection(r, 1000, 1000, bounds)
+    assert c.x == 380 && c.y == 320
+    let d = move_selection(r, 0, 5, bounds)
+    assert d.x == 100 && d.y == 105
+}
+
+test "resize_selection keeps the opposite corner or edge fixed" {
+    let b = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let br = resize_selection(r, .BR, 400, 300, b)
+    assert br.x == 100 && br.y == 100 && br.w == 300 && br.h == 200
+    let tl = resize_selection(r, .TL, 150, 120, b)
+    assert tl.x == 150 && tl.y == 120 && tl.right() == 300 && tl.bottom() == 250
+    let l = resize_selection(r, .L, 60, 999, b)
+    assert l.x == 60 && l.y == 100 && l.w == 240 && l.h == 150
+    let t = resize_selection(r, .T, 500, 40, b)
+    assert t.x == 100 && t.y == 40 && t.w == 200 && t.h == 210
+    // Crossing the fixed edge is clamped to the minimum size.
+    let min_br = resize_selection(r, .BR, 50, 50, b)
+    assert min_br.x == 100 && min_br.y == 100 && min_br.w == MIN_SELECTION && min_br.h == MIN_SELECTION
+    let min_tl = resize_selection(r, .TL, 999, 999, b)
+    assert min_tl.right() == 300 && min_tl.bottom() == 250 && min_tl.w == MIN_SELECTION && min_tl.h == MIN_SELECTION
+    // Pointer outside the screen clamps to the screen edge.
+    let out = resize_selection(r, .BR, 5000, 5000, b)
+    assert out.right() == 799 && out.bottom() == 599
+}
+
+test "resize_edges grows and shrinks only the right and bottom edges" {
+    let b = Rect.new(0, 0, 800, 600)
+    let r = Rect.new(100, 100, 200, 150)
+    let g = resize_edges(r, 30, 40, b)
+    assert g.x == 100 && g.y == 100 && g.w == 230 && g.h == 190
+    let s = resize_edges(r, -500, -500, b)
+    assert s.x == 100 && s.y == 100 && s.w == MIN_SELECTION && s.h == MIN_SELECTION
+    let c = resize_edges(r, 5000, 5000, b)
+    assert c.right() == 800 && c.bottom() == 600 && c.x == 100 && c.y == 100
+}
+
+
+// ---------------------------------------------------------------------------
+// Select tool: annotation editing geometry
+// ---------------------------------------------------------------------------
+
+test "annotation_box covers shapes, lines, text, markers and numbers" {
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 10.0; r.y1 = 20.0; r.x2 = 30.0; r.y2 = 50.0
+    let rb = annotation_box(r)
+    // pad = width/2 + 1 = 3
+    assert rb.x == 7.0 && rb.y == 17.0 && rb.w == 26.0 && rb.h == 36.0
+    let l = Annotation.make(.Line, color_white(), 6.0)
+    l.x1 = 50.0; l.y1 = 40.0; l.x2 = 20.0; l.y2 = 40.0
+    let lb = annotation_box(l)
+    // pad = 3 + 2 = 5; horizontal line has zero raw height
+    assert lb.x == 15.0 && lb.y == 35.0 && lb.w == 40.0 && lb.h == 10.0
+    let c = Annotation.make(.Censor, color_white(), 5.0)
+    c.x1 = 100.0; c.y1 = 60.0; c.x2 = 140.0; c.y2 = 90.0
+    let cb = annotation_box(c)
+    assert cb.x == 100.0 && cb.y == 60.0 && cb.w == 40.0 && cb.h == 30.0
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 200.0; n.y1 = 100.0
+    let nb = annotation_box(n)
+    assert nb.x == 183.0 && nb.y == 83.0 && nb.w == 34.0 && nb.h == 34.0
+    let t = Annotation.make(.Text, color_white(), 20.0)
+    t.x1 = 40.0; t.y1 = 30.0; t.text = "Hello"
+    let tb = annotation_box(t)
+    assert tb.x == 38.0 && tb.y == 28.0 && tb.w > 50.0 && tb.h == 24.0
+    let p = Annotation.make(.Pencil, color_white(), 4.0)
+    p.points.push(Point { x: 10.0, y: 10.0 })
+    p.points.push(Point { x: 30.0, y: 25.0 })
+    let pb = annotation_box(p)
+    assert pb.x == 6.0 && pb.y == 6.0 && pb.w == 28.0 && pb.h == 23.0
+    assert approx_text_width("WWWW", 20.0) > approx_text_width("iiii", 20.0)
+    assert approx_text_width("", 20.0) > 0.0
+}
+
+test "pick_annotation chooses the topmost shape and ignores the select tool" {
+    let xs: Vec<Annotation> = []
+    let a = Annotation.make(.Rect, color_white(), 4.0)
+    a.x1 = 10.0; a.y1 = 10.0; a.x2 = 100.0; a.y2 = 100.0
+    xs.push(a)
+    let b = Annotation.make(.Ellipse, color_white(), 4.0)
+    b.x1 = 50.0; b.y1 = 50.0; b.x2 = 150.0; b.y2 = 150.0
+    xs.push(b)
+    // (100, 50) lies on the ellipse curve and on the rect's right edge: topmost wins.
+    assert pick_annotation(xs, 100.0, 50.0, 2.0) is .Some(1)
+    // (30, 10) is on the rect's top edge but far from the ellipse.
+    assert pick_annotation(xs, 30.0, 10.0, 2.0) is .Some(0)
+    // Inside the ellipse's bounding box but well away from the curve: no hit.
+    assert pick_annotation(xs, 140.0, 60.0, 2.0) is .None
+    assert pick_annotation(xs, 300.0, 300.0, 2.0) is .None
+    let s = Annotation.make(.Select, color_white(), 1.0)
+    xs.push(s)
+    assert pick_annotation(xs, 30.0, 10.0, 2.0) is .Some(0)
+}
+
+test "moved_annotation translates every kind of annotation" {
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 10.0; r.y1 = 20.0; r.x2 = 40.0; r.y2 = 60.0
+    let m = moved_annotation(r, 5.0, -7.0)
+    assert m.x1 == 15.0 && m.y1 == 13.0 && m.x2 == 45.0 && m.y2 == 53.0
+    let p = Annotation.make(.Pencil, color_white(), 3.0)
+    p.points.push(Point { x: 1.0, y: 2.0 })
+    p.points.push(Point { x: 3.0, y: 4.0 })
+    let mp = moved_annotation(p, 10.0, 20.0)
+    assert mp.points[0].x == 11.0 && mp.points[0].y == 22.0
+    assert mp.points[1].x == 13.0 && mp.points[1].y == 24.0
+    let t = Annotation.make(.Text, color_white(), 20.0)
+    t.x1 = 5.0; t.y1 = 6.0; t.text = "hi"
+    let mt = moved_annotation(t, -2.0, 3.0)
+    assert mt.x1 == 3.0 && mt.y1 == 9.0 && mt.text == "hi"
+}
+
+test "resized_annotation maps shapes, strokes, text and markers" {
+    let b = Rect.new(0, 0, 800, 600)
+    // Rectangle fitted from (10,10)-(110,110) to (20,30)-(420,330).
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 10.0; r.y1 = 10.0; r.x2 = 110.0; r.y2 = 110.0
+    let old = annotation_box(r)
+    let target = FBox.new(20.0, 30.0, 400.0, 300.0)
+    let rr = resized_annotation(r, old, target, .BR)
+    let rb = annotation_box(rr)
+    assert (rb.x - target.x).abs() < 0.01 && (rb.y - target.y).abs() < 0.01
+    assert (rb.w - target.w).abs() < 0.01 && (rb.h - target.h).abs() < 0.01
+    // Line endpoints map to the new box edges.
+    let l = Annotation.make(.Line, color_white(), 4.0)
+    l.x1 = 0.0; l.y1 = 0.0; l.x2 = 100.0; l.y2 = 100.0
+    let lo = annotation_box(l)
+    let ln = resized_annotation(l, lo, FBox.new(0.0, 0.0, 200.0, 300.0), .BR)
+    assert (ln.x2 - ln.x1).abs() > 180.0 && (ln.y2 - ln.y1).abs() > 270.0
+    // Text scales its font size from the handle ratio.
+    let t = Annotation.make(.Text, color_white(), 20.0)
+    t.x1 = 0.0; t.y1 = 0.0; t.text = "hello"
+    let to = annotation_box(t)
+    let tn = resized_annotation(t, to, FBox.new(to.x, to.y, to.w, to.h * 2.0), .B)
+    assert tn.width == 40.0 && (tn.x1 - (to.x + 2.0)).abs() < 0.01
+    let tn2 = resized_annotation(t, to, FBox.new(to.x, to.y, to.w, 1.0), .B)
+    assert tn2.width == 8.0
+    // Number marker radius scales and recentres.
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 100.0; n.y1 = 100.0
+    let no = annotation_box(n)
+    let nn = resized_annotation(n, no, FBox.new(50.0, 60.0, no.w * 2.0, no.h * 2.0), .BR)
+    assert (nn.width - 28.0).abs() < 0.01
+    assert (nn.x1 - (50.0 + no.w)).abs() < 0.01
+    // Freehand strokes transform every point.
+    let p = Annotation.make(.Pencil, color_white(), 3.0)
+    p.points.push(Point { x: 10.0, y: 10.0 })
+    p.points.push(Point { x: 20.0, y: 30.0 })
+    let po = annotation_box(p)
+    let pn = resized_annotation(p, po, FBox.new(po.x, po.y, po.w * 2.0, po.h * 2.0), .BR)
+    assert pn.points.len() == 2 && pn.points[1].x > p.points[1].x
+    let _ = b
+}
+
+test "resize_box_f enforces minimum size, bounds and handles" {
+    let bounds = FBox.new(0.0, 0.0, 500.0, 400.0)
+    let b = FBox.new(100.0, 100.0, 200.0, 100.0)
+    let nb = resize_box_f(b, .TL, 120.0, 130.0, bounds)
+    assert nb.x == 120.0 && nb.y == 130.0 && nb.right() == 300.0 && nb.bottom() == 200.0
+    let clamped = resize_box_f(b, .BR, 9999.0, 9999.0, bounds)
+    assert clamped.right() == 500.0 && clamped.bottom() == 400.0
+    let tiny = resize_box_f(b, .BR, 0.0, 0.0, bounds)
+    assert tiny.w == MIN_BOX && tiny.h == MIN_BOX && tiny.x == 100.0 && tiny.y == 100.0
+    assert FBox.new(0.0, 0.0, 10.0, 10.0).inflate(2.0).w == 14.0
+    let (dx, dy) = clamp_move(FBox.new(10.0, 10.0, 50.0, 50.0), -100.0, 1000.0, FBox.new(0.0, 0.0, 200.0, 200.0))
+    assert dx == -10.0 && dy == 140.0
+}
+
+test "annotation restyle and removal helpers" {
+    let r = Annotation.make(.Rect, color_white(), 3.0)
+    r.x1 = 5.0; r.y1 = 6.0; r.x2 = 25.0; r.y2 = 26.0
+    let c = recolored_annotation(r, palm_test_color())
+    assert c.color.r == 1u8 && c.x1 == 5.0
+    let big = resized_annotation_preset(r, 2)
+    assert big.width == stroke_size(2)
+    let t = Annotation.make(.Text, color_white(), 18.0)
+    assert resized_annotation_preset(t, 2).width == text_size(2)
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    assert resized_annotation_preset(n, 0).width == number_radius(0)
+    let xs: Vec<Annotation> = []
+    xs.push(r)
+    xs.push(t)
+    xs.push(n)
+    let left = without_annotation(xs, 1)
+    assert left.len() == 2 && left[0].tool is .Rect && left[1].tool is .Number
+}
+
+fn palm_test_color() -> Rgba {
+    Rgba { r: 1, g: 2, b: 3, a: 255 }
+}
+
+test "shifted_annotations keeps annotations anchored when the area moves" {
+    let xs: Vec<Annotation> = []
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 10.0; r.y1 = 20.0; r.x2 = 40.0; r.y2 = 60.0
+    xs.push(r)
+    let t = Annotation.make(.Text, color_white(), 20.0)
+    t.x1 = 5.0; t.y1 = 6.0; t.text = "hi"
+    xs.push(t)
+    let out = shifted_annotations(xs, 15.0, -5.0)
+    assert out[0].x1 == 25.0 && out[0].y1 == 15.0 && out[0].x2 == 55.0 && out[0].y2 == 55.0
+    assert out[1].x1 == 20.0 && out[1].y1 == 1.0 && out[1].text == "hi"
+    // Original is untouched (fresh copies).
+    assert xs[0].x1 == 10.0 && xs[1].x1 == 5.0
+    let same = shifted_annotations(xs, 0.0, 0.0)
+    assert same[0].x1 == 10.0 && same[1].x1 == 5.0
+    // A stray Select tool entry passes through without geometry changes.
+    let sel = Annotation.make(.Select, color_white(), 1.0)
+    let xs2: Vec<Annotation> = []
+    xs2.push(sel)
+    assert shifted_annotations(xs2, 9.0, 9.0).len() == 1
+}
+
+// ---------------------------------------------------------------------------
+// Shape-tied hit testing, handles and endpoint/radius editing
+// ---------------------------------------------------------------------------
+
+fn test_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.05
+}
+
+test "annotation_hit is tied to the drawn shape instead of its bounding box" {
+    // Ellipse: curve hits, bbox corners and centre misses.
+    let e = Annotation.make(.Ellipse, color_white(), 4.0)
+    e.x1 = 0.0; e.y1 = 0.0; e.x2 = 100.0; e.y2 = 100.0
+    assert annotation_hit(e, 50.0, 0.0, 2.0)     // top of curve
+    assert annotation_hit(e, 100.0, 50.0, 2.0)   // right of curve
+    assert annotation_hit(e, 15.0, 15.0, 2.0)    // near upper-left curve
+    assert !annotation_hit(e, 5.0, 5.0, 2.0)     // bbox corner, outside ellipse
+    assert !annotation_hit(e, 50.0, 50.0, 2.0)   // centre, hollow
+    // Line: near the stroke only, not the bbox corners.
+    let l = Annotation.make(.Line, color_white(), 4.0)
+    l.x1 = 0.0; l.y1 = 0.0; l.x2 = 100.0; l.y2 = 100.0
+    assert annotation_hit(l, 50.0, 50.0, 2.0)
+    assert annotation_hit(l, 52.0, 50.0, 3.0)
+    assert !annotation_hit(l, 10.0, 90.0, 3.0)
+    assert !annotation_hit(l, 100.0, 0.0, 3.0)
+    // Arrow: shaft and head, not the empty corners.
+    let ar = Annotation.make(.Arrow, color_white(), 4.0)
+    ar.x1 = 0.0; ar.y1 = 100.0; ar.x2 = 100.0; ar.y2 = 100.0
+    assert annotation_hit(ar, 50.0, 100.0, 2.0)
+    assert annotation_hit(ar, 96.0, 104.0, 2.0)   // inside arrow head
+    assert !annotation_hit(ar, 50.0, 80.0, 2.0)
+    // Rect: edges only, hollow interior misses.
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 0.0; r.y1 = 0.0; r.x2 = 100.0; r.y2 = 60.0
+    assert annotation_hit(r, 50.0, 0.0, 2.0)
+    assert annotation_hit(r, 100.0, 30.0, 2.0)
+    assert !annotation_hit(r, 50.0, 30.0, 2.0)
+    // Censor: filled area.
+    let c = Annotation.make(.Censor, color_white(), 5.0)
+    c.x1 = 10.0; c.y1 = 10.0; c.x2 = 60.0; c.y2 = 40.0
+    assert annotation_hit(c, 30.0, 25.0, 0.0)
+    assert !annotation_hit(c, 70.0, 25.0, 0.0)
+    // Pencil: along the path only.
+    let p = Annotation.make(.Pencil, color_white(), 4.0)
+    p.points.push(Point { x: 0.0, y: 0.0 })
+    p.points.push(Point { x: 50.0, y: 50.0 })
+    p.points.push(Point { x: 100.0, y: 0.0 })
+    assert annotation_hit(p, 25.0, 25.0, 2.0)
+    assert annotation_hit(p, 75.0, 25.0, 2.0)
+    assert !annotation_hit(p, 50.0, 10.0, 2.0)
+    // Text, number and marker.
+    let t = Annotation.make(.Text, color_white(), 20.0)
+    t.x1 = 10.0; t.y1 = 10.0; t.text = "Hello"
+    assert annotation_hit(t, 20.0, 20.0, 0.0)
+    assert !annotation_hit(t, 400.0, 20.0, 0.0)
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 50.0; n.y1 = 50.0
+    assert annotation_hit(n, 50.0, 50.0, 0.0)
+    assert annotation_hit(n, 62.0, 50.0, 0.0)
+    assert !annotation_hit(n, 70.0, 70.0, 0.0)
+    let mk = Annotation.make(.Marker, color_white(), 4.0)
+    mk.points.push(Point { x: 0.0, y: 0.0 })
+    mk.points.push(Point { x: 100.0, y: 0.0 })
+    assert annotation_hit(mk, 50.0, 7.0, 1.0)   // within marker half-thickness 8 + 1
+    assert !annotation_hit(mk, 50.0, 20.0, 1.0)
+}
+
+test "annotation_handles sit on the shape itself" {
+    // Ellipse: 8 handles all lie on the curve.
+    let e = Annotation.make(.Ellipse, color_white(), 4.0)
+    e.x1 = 0.0; e.y1 = 0.0; e.x2 = 100.0; e.y2 = 60.0
+    let hs = annotation_handles(e)
+    assert hs.len() == 8
+    for h in hs {
+        let nx = (h.x - 50.0) / 50.0
+        let ny = (h.y - 30.0) / 30.0
+        assert test_near(nx * nx + ny * ny, 1.0)
+    }
+    // Line/arrow: one handle per endpoint.
+    let l = Annotation.make(.Line, color_white(), 4.0)
+    l.x1 = 10.0; l.y1 = 20.0; l.x2 = 90.0; l.y2 = 70.0
+    let lh = annotation_handles(l)
+    assert lh.len() == 2
+    assert lh[0].kind is .P1 && lh[0].x == 10.0 && lh[0].y == 20.0
+    assert lh[1].kind is .P2 && lh[1].x == 90.0 && lh[1].y == 70.0
+    // Number: 4 handles on the circle.
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 100.0; n.y1 = 100.0
+    let nh = annotation_handles(n)
+    assert nh.len() == 4
+    for h in nh {
+        assert test_near((h.x - 100.0).hypot(h.y - 100.0), 14.0)
+    }
+    // Pencil: handles at extreme points of the stroke.
+    let p = Annotation.make(.Pencil, color_white(), 4.0)
+    p.points.push(Point { x: 10.0, y: 50.0 })
+    p.points.push(Point { x: 40.0, y: 10.0 })
+    p.points.push(Point { x: 70.0, y: 80.0 })
+    let ph = annotation_handles(p)
+    assert ph.len() == 4
+    assert ph[0].kind is .L && ph[0].x == 10.0 && ph[0].y == 50.0
+    assert ph[1].kind is .R && ph[1].x == 70.0 && ph[1].y == 80.0
+    assert ph[2].kind is .T && ph[2].x == 40.0 && ph[2].y == 10.0
+    assert ph[3].kind is .B && ph[3].x == 70.0 && ph[3].y == 80.0
+    // Rect still has the eight box handles on its bounds.
+    let r = Annotation.make(.Rect, color_white(), 4.0)
+    r.x1 = 10.0; r.y1 = 10.0; r.x2 = 110.0; r.y2 = 70.0
+    assert annotation_handles(r).len() == 8
+    // Handle hit testing picks the nearest shape handle.
+    assert hit_annotation_handle(l, 12.0, 21.0, 6.0) is .P1
+    assert hit_annotation_handle(l, 88.0, 72.0, 6.0) is .P2
+    assert hit_annotation_handle(l, 50.0, 50.0, 6.0) is .None
+    assert hit_annotation_handle(e, 50.0, 0.5, 6.0) is .T
+    let tl = hit_annotation_handle(e, 50.0 - 35.35, 30.0 - 21.21, 6.0)
+    assert tl is .TL
+    assert hit_annotation_handle(n, 100.0 + 9.9, 100.0 + 9.9, 4.0) is .BR
+    assert hit_annotation_handle(n, 100.0, 100.0, 4.0) is .None
+}
+
+test "moved_endpoint and resized_number edit the line and marker directly" {
+    let bounds = FBox.new(0.0, 0.0, 200.0, 150.0)
+    let l = Annotation.make(.Line, color_white(), 4.0)
+    l.x1 = 10.0; l.y1 = 20.0; l.x2 = 100.0; l.y2 = 80.0
+    let l2 = moved_endpoint(l, .P2, 150.0, 120.0, bounds)
+    assert l2.x1 == 10.0 && l2.y1 == 20.0 && l2.x2 == 150.0 && l2.y2 == 120.0
+    let l3 = moved_endpoint(l, .P1, -50.0, 999.0, bounds)
+    assert l3.x1 == 0.0 && l3.y1 == 150.0 && l3.x2 == 100.0 && l3.y2 == 80.0
+    assert l.x2 == 100.0
+    let n = Annotation.make(.Number, color_white(), 14.0)
+    n.x1 = 100.0; n.y1 = 80.0
+    assert resized_number(n, 120.0, 80.0, bounds).width == 20.0
+    assert resized_number(n, 300.0, 80.0, bounds).width == 140.0
+    assert resized_number(n, 101.0, 80.0, bounds).width == 5.0
+    assert n.width == 14.0
+}
+
+test "gvariant_quote escapes text for gdbus arguments" {
+    assert gvariant_quote("ScreenGrab") == "'ScreenGrab'"
+    assert gvariant_quote("it's ok") == "'it\\'s ok'" || gvariant_quote("it's ok") == "'it\'s ok'"
+    let q = gvariant_quote("a'b\\c\nd")
+    assert q.starts_with("'") && q.ends_with("'")
+    assert !q.contains("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Multi-monitor placement (stacked HDMI above laptop, as on the dev machine)
+// ---------------------------------------------------------------------------
+
+fn test_stacked_monitors() -> Vec<Rect> {
+    let mons: Vec<Rect> = []
+    mons.push(Rect.new(0, 0, 1920, 1080))     // external HDMI at root origin
+    mons.push(Rect.new(0, 1080, 1920, 1080))  // primary laptop below it
+    mons
+}
+
+test "monitor_at and monitor_for_area understand stacked monitors" {
+    let mons = test_stacked_monitors()
+    let a = monitor_at(mons, 100, 100)
+    assert a.x == 0 && a.y == 0 && a.w == 1920 && a.h == 1080
+    let b = monitor_at(mons, 100, 1500)
+    assert b.x == 0 && b.y == 1080 && b.w == 1920 && b.h == 1080
+    // Point exactly on the seam belongs to the lower monitor.
+    let c = monitor_at(mons, 10, 1080)
+    assert c.y == 1080
+    // A selection fully inside the external monitor resolves to it.
+    let ext = monitor_for_area(mons, Rect.new(0, 0, 1920, 1080), 1920, 2160)
+    assert ext.y == 0 && ext.h == 1080
+    let laptop = monitor_for_area(mons, Rect.new(10, 1200, 400, 300), 1920, 2160)
+    assert laptop.y == 1080
+    // A selection spanning both monitors (or crossing the seam) uses the screen.
+    let both = monitor_for_area(mons, Rect.new(0, 0, 1920, 2160), 1920, 2160)
+    assert both.y == 0 && both.h == 2160
+    let crossing = monitor_for_area(mons, Rect.new(0, 900, 100, 300), 1920, 2160)
+    assert crossing.h == 2160
+}
+
+test "editor toolbar stays on the selected monitor instead of spilling over" {
+    let mons = test_stacked_monitors()
+    // Full external monitor (0,0,1920,1080): there is no room below inside the
+    // monitor, so the toolbar must sit inside its bottom edge, above y=1080.
+    let ext = Rect.new(0, 0, 1920, 1080)
+    let bounds = monitor_for_area(mons, ext, 1920, 2160)
+    assert bounds.y == 0 && bounds.h == 1080
+    let tb = build_toolbar(ext, bounds)
+    assert tb.w == 732.0 && tb.h == 88.0
+    assert tb.y == 978.0
+    assert tb.y + tb.h <= 1080.0 - 8.0 + 0.01
+    assert tb.x >= 8.0 && tb.x + tb.w <= 1920.0 - 8.0 + 0.01
+    // A region on the external monitor with room below keeps the toolbar below it.
+    let small = Rect.new(100, 100, 500, 300)
+    let tb2 = build_toolbar(small, monitor_for_area(mons, small, 1920, 2160))
+    assert tb2.y == 412.0
+    assert tb2.y + tb2.h <= 1080.0 - 8.0 + 0.01
+    // A region near the bottom of the external monitor puts the toolbar above it.
+    let low = Rect.new(100, 800, 500, 200)
+    let tb3 = build_toolbar(low, monitor_for_area(mons, low, 1920, 2160))
+    assert tb3.y == 800.0 - 12.0 - 88.0
+    // Regions on the laptop monitor stay on the laptop monitor.
+    let lap = Rect.new(100, 1700, 500, 200)
+    let bounds_lap = monitor_for_area(mons, lap, 1920, 2160)
+    let tb4 = build_toolbar(lap, bounds_lap)
+    assert tb4.y == 1912.0
+    assert tb4.y >= 1080.0 && tb4.y + tb4.h <= 2160.0 - 8.0 + 0.01
+    // Spanning both monitors falls back to screen bounds and stays on-screen.
+    let both = Rect.new(0, 0, 1920, 2160)
+    let tb5 = build_toolbar(both, monitor_for_area(mons, both, 1920, 2160))
+    assert tb5.y + tb5.h <= 2160.0 - 8.0 + 0.01
+    // Horizontal clamping respects a monitor offset (side-by-side setups).
+    let mons2: Vec<Rect> = []
+    mons2.push(Rect.new(0, 0, 1920, 1080))
+    mons2.push(Rect.new(1920, 0, 1280, 1024))
+    let right = Rect.new(2000, 100, 300, 200)
+    let b2 = monitor_for_area(mons2, right, 3200, 1080)
+    assert b2.x == 1920 && b2.w == 1280
+    let tb6 = build_toolbar(right, b2)
+    assert tb6.x >= 1928.0 && tb6.x + tb6.w <= 3200.0 - 8.0 + 0.01
+}
+
+test "maximized window shadows do not leak the neighbouring monitor's top bar" {
+    let mons = test_stacked_monitors()
+    // Chrome maximized on the external 1920x1080 monitor reports 1952x1122 at
+    // -16,-10 (CSD shadow margins). Clamped to the root it is 1920x1112, which
+    // would include the laptop's GNOME top bar; trimming gives 1920x1080.
+    let raw = Rect.new(-16, -10, 1952, 1122)
+    let clamped = raw.intersect(Rect.new(0, 0, 1920, 2160))
+    assert clamped.x == 0 && clamped.y == 0 && clamped.w == 1920 && clamped.h == 1112
+    let fixed = trimmed_window_rect(clamped, mons)
+    assert fixed.x == 0 && fixed.y == 0 && fixed.w == 1920 && fixed.h == 1080
+    // A window fully inside one monitor is unchanged.
+    let inside = Rect.new(100, 100, 500, 300)
+    let same = trimmed_window_rect(inside, mons)
+    assert same.x == 100 && same.y == 100 && same.w == 500 && same.h == 300
+    // A window genuinely spanning the seam keeps its full bounds.
+    let span = Rect.new(0, 900, 1920, 400)
+    let sp = trimmed_window_rect(span, mons)
+    assert sp.y == 900 && sp.h == 400
+    // Side-by-side: a 16px shadow bleed snaps back to the monitor.
+    let mons2: Vec<Rect> = []
+    mons2.push(Rect.new(0, 0, 1920, 1080))
+    mons2.push(Rect.new(1920, 0, 1280, 1024))
+    let bleed = Rect.new(0, 0, 1936, 1080)
+    let b = trimmed_window_rect(bleed, mons2)
+    assert b.w == 1920
+    // A bleed beyond the 5% tolerance is left alone.
+    let wide = Rect.new(0, 0, 2100, 1080)
+    let wfixed = trimmed_window_rect(wide, mons2)
+    assert wfixed.w == 2100
+}
+
+test "drag selection slight overshoot snaps back onto the monitor" {
+    let mons = test_stacked_monitors()
+    // Dragged 32px past the external monitor's bottom onto the laptop top bar.
+    let overshoot = Rect.new(0, 0, 1920, 1112)
+    let snapped = snap_selection_to_monitors(overshoot, mons)
+    assert snapped.y == 0 && snapped.h == 1080 && snapped.w == 1920
+    // Overshoot from the laptop monitor up into the external monitor.
+    let over2 = Rect.new(0, 1060, 1920, 1100)
+    let snapped2 = snap_selection_to_monitors(over2, mons)
+    assert snapped2.y == 1080 && snapped2.h == 1080
+    // Exact monitor selection is unchanged.
+    let exact = Rect.new(0, 0, 1920, 1080)
+    let s3 = snap_selection_to_monitors(exact, mons)
+    assert s3.y == 0 && s3.h == 1080
+    // Selection genuinely spanning both monitors stays untouched.
+    let both = Rect.new(0, 0, 1920, 2160)
+    let s4 = snap_selection_to_monitors(both, mons)
+    assert s4.y == 0 && s4.h == 2160
+    // Small region inside one monitor stays exactly as dragged.
+    let small = Rect.new(50, 60, 400, 300)
+    let s5 = snap_selection_to_monitors(small, mons)
+    assert s5.x == 50 && s5.y == 60 && s5.w == 400 && s5.h == 300
+}

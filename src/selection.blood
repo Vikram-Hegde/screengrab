@@ -1,0 +1,153 @@
+/// Pure geometry for the selection overlay: resize handles, moving, nudging
+/// and edge-resizing an existing selection inside the screen bounds.
+namespace screengrab
+
+/// Minimum selection size in pixels.
+pub const MIN_SELECTION: i64 = 8;
+
+/// Resize handles around a selection (corners and edge midpoints).
+@derive(Copy, Eq)
+pub enum Handle {
+    None
+    TL
+    T
+    TR
+    R
+    BR
+    B
+    BL
+    L
+    /// Start point of a Line/Arrow annotation.
+    P1
+    /// End point of a Line/Arrow annotation.
+    P2
+}
+
+/// Centre point of a handle on selection `r`.
+pub fn handle_point(r: Rect, h: Handle) -> (i64, i64) {
+    let mx = r.x + r.w / 2
+    let my = r.y + r.h / 2
+    match h {
+        .TL => (r.x, r.y),
+        .T => (mx, r.y),
+        .TR => (r.right(), r.y),
+        .R => (r.right(), my),
+        .BR => (r.right(), r.bottom()),
+        .B => (mx, r.bottom()),
+        .BL => (r.x, r.bottom()),
+        .L => (r.x, my),
+        .P1 | .P2 | .None => (mx, my),
+    }
+}
+
+/// Finds the handle of `r` under (x, y), within `slop` pixels. Corners win over
+/// edge handles when a selection is small enough for them to overlap.
+pub fn hit_handle(r: Rect, x: i64, y: i64, slop: i64) -> Handle {
+    let corners: [Handle; 4] = [.TL, .TR, .BR, .BL]
+    for h in corners {
+        let (hx, hy) = handle_point(r, h)
+        if i64_abs(x - hx) <= slop && i64_abs(y - hy) <= slop {
+            return h
+        }
+    }
+    let edges: [Handle; 4] = [.T, .R, .B, .L]
+    for h in edges {
+        let (hx, hy) = handle_point(r, h)
+        if i64_abs(x - hx) <= slop && i64_abs(y - hy) <= slop {
+            return h
+        }
+    }
+    .None
+}
+
+/// X cursor glyph for a handle (X11 cursorfont codes).
+pub fn handle_cursor(h: Handle) -> u32 {
+    match h {
+        .TL => XC_TOP_LEFT_CORNER,
+        .T => XC_TOP_SIDE,
+        .TR => XC_TOP_RIGHT_CORNER,
+        .R => XC_RIGHT_SIDE,
+        .BR => XC_BOTTOM_RIGHT_CORNER,
+        .B => XC_BOTTOM_SIDE,
+        .BL => XC_BOTTOM_LEFT_CORNER,
+        .L => XC_LEFT_SIDE,
+        .P1 | .P2 => XC_CROSSHAIR,
+        .None => XC_LEFT_PTR,
+    }
+}
+
+/// Clamps `(x, y)` into the inclusive pixel range of `bounds`.
+fn clamp_pt(x: i64, y: i64, bounds: Rect) -> (i64, i64) {
+    let cx = if x < bounds.x { bounds.x } else if x > bounds.right() - 1 { bounds.right() - 1 } else { x }
+    let cy = if y < bounds.y { bounds.y } else if y > bounds.bottom() - 1 { bounds.bottom() - 1 } else { y }
+    (cx, cy)
+}
+
+/// Moves the selection by (dx, dy), keeping it fully inside `bounds`.
+pub fn move_selection(r: Rect, dx: i64, dy: i64, bounds: Rect) -> Rect {
+    let max_x = bounds.right() - r.w
+    let max_y = bounds.bottom() - r.h
+    let nx = i64_min(i64_max(r.x + dx, bounds.x), max_x)
+    let ny = i64_min(i64_max(r.y + dy, bounds.y), max_y)
+    Rect { x: nx, y: ny, w: r.w, h: r.h }
+}
+
+/// Resizes `origin` by dragging `h` to pointer (px, py), keeping the opposite
+/// edge or corner fixed, enforcing [[MIN_SELECTION]] and staying in `bounds`.
+pub fn resize_selection(origin: Rect, h: Handle, px: i64, py: i64, bounds: Rect) -> Rect {
+    let (x, y) = clamp_pt(px, py, bounds)
+    let left = origin.x
+    let right = origin.right()
+    let top = origin.y
+    let bottom = origin.bottom()
+    let min = MIN_SELECTION
+    match h {
+        .TL => {
+            let nx = i64_min(x, right - min)
+            let ny = i64_min(y, bottom - min)
+            Rect.new(nx, ny, right - nx, bottom - ny)
+        },
+        .T => {
+            let ny = i64_min(y, bottom - min)
+            Rect.new(left, ny, origin.w, bottom - ny)
+        },
+        .TR => {
+            let nx = i64_max(x, left + min)
+            let ny = i64_min(y, bottom - min)
+            Rect.new(left, ny, nx - left, bottom - ny)
+        },
+        .R => {
+            let nx = i64_max(x, left + min)
+            Rect.new(left, top, nx - left, origin.h)
+        },
+        .BR => {
+            let nx = i64_max(x, left + min)
+            let ny = i64_max(y, top + min)
+            Rect.new(left, top, nx - left, ny - top)
+        },
+        .B => {
+            let ny = i64_max(y, top + min)
+            Rect.new(left, top, origin.w, ny - top)
+        },
+        .BL => {
+            let nx = i64_min(x, right - min)
+            let ny = i64_max(y, top + min)
+            Rect.new(nx, top, right - nx, ny - top)
+        },
+        .L => {
+            let nx = i64_min(x, right - min)
+            Rect.new(nx, top, right - nx, origin.h)
+        },
+        .P1 | .P2 | .None => origin,
+    }
+}
+
+/// Grows/shrinks the right and bottom edges by (dw, dh) for Alt+Arrow keys:
+/// width/height stay at least [[MIN_SELECTION]] and within `bounds`.
+pub fn resize_edges(r: Rect, dw: i64, dh: i64, bounds: Rect) -> Rect {
+    let max_w = bounds.right() - r.x
+    let max_h = bounds.bottom() - r.y
+    let nw = i64_min(i64_max(r.w + dw, MIN_SELECTION), max_w)
+    let nh = i64_min(i64_max(r.h + dh, MIN_SELECTION), max_h)
+    Rect { x: r.x, y: r.y, w: nw, h: nh }
+}

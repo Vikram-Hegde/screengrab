@@ -1,0 +1,112 @@
+/// Minimal Cairo bindings for ScreenGrab's software renderer. All drawing is
+/// done into ARGB32 pixel buffers owned by Blood (`gfx.blood`); nothing is
+/// drawn directly to X11.
+namespace screengrab
+
+/// Opaque `cairo_t *`.
+@derive(Copy)
+@repr(transparent)
+pub struct Cairo {
+    priv raw: u64
+}
+
+/// Opaque `cairo_surface_t *`.
+@derive(Copy)
+@repr(transparent)
+pub struct Surface {
+    priv raw: u64
+}
+
+/// `cairo_text_extents_t`.
+@repr(C)
+@derive(Copy)
+pub struct TextExtents {
+    pub x_bearing: f64 = 0.0
+    pub y_bearing: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub x_advance: f64 = 0.0
+    pub y_advance: f64 = 0.0
+}
+
+// cairo_format_t
+pub const FORMAT_ARGB32: i32 = 0
+// cairo_operator_t (CLEAR=0, SOURCE=1, OVER=2, ...)
+pub const OP_CLEAR: i32 = 0
+pub const OP_SOURCE: i32 = 1
+pub const OP_OVER: i32 = 2
+// cairo_line_cap_t
+pub const CAP_BUTT: i32 = 0
+pub const CAP_ROUND: i32 = 1
+pub const CAP_SQUARE: i32 = 2
+// cairo_line_join_t
+pub const JOIN_MITER: i32 = 0
+pub const JOIN_ROUND: i32 = 1
+pub const JOIN_BEVEL: i32 = 2
+// cairo_font_slant_t / cairo_font_weight_t
+pub const SLANT_NORMAL: i32 = 0
+pub const WEIGHT_NORMAL: i32 = 0
+pub const WEIGHT_BOLD: i32 = 1
+// cairo_filter_t
+pub const FILTER_NEAREST: i32 = 2
+pub const FILTER_BILINEAR: i32 = 3
+pub const FILTER_GOOD: i32 = 4
+// cairo_extend_t
+pub const EXTEND_NONE: i32 = 1
+
+pub extern service Cr {
+    fn image_surface_for_data(@ptr mut data: [u8], format: i32, w: i32, h: i32, stride: i32) -> Surface = "cairo_image_surface_create_for_data"
+    fn image_surface_for_data_ro(@ptr data: [u8], format: i32, w: i32, h: i32, stride: i32) -> Surface = "cairo_image_surface_create_for_data"
+    fn surface_destroy(s: Surface) = "cairo_surface_destroy"
+    fn surface_flush(s: Surface) = "cairo_surface_flush"
+    fn surface_mark_dirty(s: Surface) = "cairo_surface_mark_dirty"
+    fn create(s: Surface) -> Cairo = "cairo_create"
+    fn destroy(c: Cairo) = "cairo_destroy"
+    fn status(c: Cairo) -> i32 = "cairo_status"
+    fn set_source_rgba(c: Cairo, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn set_source_surface(c: Cairo, s: Surface, x: f64, y: f64) = "cairo_set_source_surface"
+    fn set_source(c: Cairo, p: Pattern) = "cairo_set_source"
+    fn pattern_create_for_surface(s: Surface) -> Pattern = "cairo_pattern_create_for_surface"
+    fn pattern_set_filter(p: Pattern, filter: i32) = "cairo_pattern_set_filter"
+    fn pattern_set_extend(p: Pattern, extend: i32) = "cairo_pattern_set_extend"
+    fn pattern_create_linear(x0: f64, y0: f64, x1: f64, y1: f64) -> Pattern = "cairo_pattern_create_linear"
+    fn pattern_add_color_stop_rgba(p: Pattern, offset: f64, r: f64, g: f64, b: f64, a: f64) = "cairo_pattern_add_color_stop_rgba"
+    fn pattern_destroy(p: Pattern) = "cairo_pattern_destroy"
+    fn paint(c: Cairo) = "cairo_paint"
+    fn paint_with_alpha(c: Cairo, a: f64) = "cairo_paint_with_alpha"
+    fn rectangle(c: Cairo, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn fill(c: Cairo) = "cairo_fill"
+    fn fill_preserve(c: Cairo) = "cairo_fill_preserve"
+    fn stroke(c: Cairo) = "cairo_stroke"
+    fn stroke_preserve(c: Cairo) = "cairo_stroke_preserve"
+    fn clip(c: Cairo) = "cairo_clip"
+    fn reset_clip(c: Cairo) = "cairo_reset_clip"
+    fn arc(c: Cairo, xc: f64, yc: f64, radius: f64, a1: f64, a2: f64) = "cairo_arc"
+    fn move_to(c: Cairo, x: f64, y: f64) = "cairo_move_to"
+    fn line_to(c: Cairo, x: f64, y: f64) = "cairo_line_to"
+    fn curve_to(c: Cairo, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) = "cairo_curve_to"
+    fn close_path(c: Cairo) = "cairo_close_path"
+    fn new_path(c: Cairo) = "cairo_new_path"
+    fn set_line_width(c: Cairo, w: f64) = "cairo_set_line_width"
+    fn set_line_cap(c: Cairo, cap: i32) = "cairo_set_line_cap"
+    fn set_line_join(c: Cairo, join: i32) = "cairo_set_line_join"
+    fn set_operator(c: Cairo, op: i32) = "cairo_set_operator"
+    fn save(c: Cairo) = "cairo_save"
+    fn restore(c: Cairo) = "cairo_restore"
+    fn translate(c: Cairo, x: f64, y: f64) = "cairo_translate"
+    fn scale(c: Cairo, sx: f64, sy: f64) = "cairo_scale"
+    fn rotate(c: Cairo, angle: f64) = "cairo_rotate"
+    fn select_font_face(c: Cairo, family: std.ffi.CStr, slant: i32, weight: i32) = "cairo_select_font_face"
+    fn set_font_size(c: Cairo, size: f64) = "cairo_set_font_size"
+    fn show_text(c: Cairo, @ptr text: [u8]) = "cairo_show_text"
+    fn text_extents(c: Cairo, @ptr text: [u8], mut ext: TextExtents) = "cairo_text_extents"
+    fn set_dash(c: Cairo, @ptr dashes: [f64], n: i32, offset: f64) = "cairo_set_dash"
+    fn set_antialias(c: Cairo, a: i32) = "cairo_set_antialias"
+}
+
+/// Opaque `cairo_pattern_t *`.
+@derive(Copy)
+@repr(transparent)
+pub struct Pattern {
+    priv raw: u64
+}

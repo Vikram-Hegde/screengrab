@@ -1,0 +1,39 @@
+Package {
+    name: "screengrab"
+    version: "0.1.0"
+    entry: "screengrab.main"
+    src: "src"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "XOpenDisplay", "XCloseDisplay", "XDefaultScreen", "XDisplayWidth", "XDisplayHeight",
+            "XRootWindow", "XDefaultDepth", "XDefaultVisual", "XGetImage", "XDestroyImage",
+            "XSync", "XFlush", "XPending", "XNextEvent", "XLookupString",
+            "XCreateWindow", "XChangeWindowAttributes", "XMapWindow", "XUnmapWindow",
+            "XDestroyWindow", "XMoveWindow", "XRaiseWindow", "XSetInputFocus",
+            "XCreateGC", "XFreeGC", "XCreateImage", "XPutImage",
+            "XCreateFontCursor", "XDefineCursor", "XFreeCursor",
+            "XGrabPointer", "XUngrabPointer", "XGrabKeyboard", "XUngrabKeyboard",
+            "XQueryTree", "XFree", "XGetWindowAttributes", "XTranslateCoordinates",
+            "XQueryPointer", "XineramaIsActive", "XineramaQueryScreens",
+            "cairo_image_surface_create_for_data", "cairo_surface_destroy", "cairo_surface_flush",
+            "cairo_surface_mark_dirty", "cairo_create", "cairo_destroy", "cairo_status",
+            "cairo_set_source_rgba", "cairo_set_source_surface", "cairo_set_source",
+            "cairo_pattern_create_for_surface", "cairo_pattern_set_filter",
+            "cairo_pattern_set_extend", "cairo_pattern_destroy",
+            "cairo_pattern_create_linear", "cairo_pattern_add_color_stop_rgba",
+            "cairo_paint", "cairo_paint_with_alpha", "cairo_rectangle", "cairo_fill",
+            "cairo_fill_preserve", "cairo_stroke", "cairo_stroke_preserve", "cairo_clip",
+            "cairo_reset_clip", "cairo_arc", "cairo_move_to", "cairo_line_to", "cairo_curve_to",
+            "cairo_close_path", "cairo_new_path", "cairo_set_line_width", "cairo_set_line_cap",
+            "cairo_set_line_join", "cairo_set_operator", "cairo_save", "cairo_restore",
+            "cairo_translate", "cairo_scale", "cairo_rotate", "cairo_select_font_face",
+            "cairo_set_font_size", "cairo_show_text", "cairo_text_extents", "cairo_set_dash",
+            "cairo_set_antialias",
+        ]
+        linux: Link {
+            libs: ["X11", "Xinerama", "cairo"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

@@ -1,0 +1,154 @@
+/// Floating "pinned" screenshots: borderless always-on-top windows that can be
+/// dragged around the desktop. Left-drag moves a pin; right-click, middle-click,
+/// Esc or Q closes it.
+namespace screengrab
+
+pub struct PinItem {
+    pub image: Bitmap
+    pub x: i32
+    pub y: i32
+}
+
+priv struct PinWindow {
+    app: AppWindow
+    image: Bitmap
+    x: i32
+    y: i32
+    dragging: bool
+    off_x: i32
+    off_y: i32
+    closing: bool
+    dirty: bool
+}
+
+fn paint_pin(mut c: Canvas, image: Bitmap, dragging: bool) needs { Cr } {
+    c.clear(color_ink(), 1.0)
+    c.draw_bitmap(image, 2.0, 2.0, 1.0)
+    let pw = c.w.to_f64()
+    let ph = c.h.to_f64()
+    c.stroke_rect(0.5, 0.5, pw - 1.0, ph - 1.0, 1.0, color_white(), if dragging { 0.45 } else { 0.22 })
+}
+
+fn render_pin(mut p: PinWindow) needs { Cr } {
+    paint_pin(mut p.app.canvas, p.image, p.dragging)
+}
+
+fn open_pin(screen: Screen, move item: PinItem) -> Option<PinWindow> needs { X11, Cr } {
+    let w = item.image.w + 4u64
+    let h = item.image.h + 4u64
+    if w == 0 || h == 0 || w > 20_000u64 || h > 20_000u64 { return .None }
+    let mask = KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK
+    let .Some(app) = AppWindow.open(screen.d, screen.root, item.x, item.y, w.to_u32(), h.to_u32(), mask, XC_FLEUR) else { return .None }
+    let _ = X11.raise_window(screen.d, app.win)
+    let p = PinWindow {
+        app,
+        image: item.image,
+        x: item.x,
+        y: item.y,
+        dragging: false,
+        off_x: 0,
+        off_y: 0,
+        closing: false,
+        dirty: true,
+    }
+    render_pin(mut p)
+    p.app.present()
+    .Some(p)
+}
+
+/// Convenience wrapper for a single pinned image.
+pub fn run_one_pin(screen: Screen, move item: PinItem) -> u8 needs { X11, Cr, std.sys.Clock } {
+    let items: Vec<PinItem> = []
+    items.push(move item)
+    run_pins(screen, move items)
+}
+
+/// Opens all pins and runs their event loop until the last one is closed.
+pub fn run_pins(screen: Screen, move items: Vec<PinItem>) -> u8 needs { X11, Cr, std.sys.Clock } {
+    let pins: Vec<PinWindow> = []
+    for it in move items {
+        match open_pin(screen, move it) {
+            .Some(p) => pins.push(p),
+            .None => {},
+        }
+    }
+    if pins.len() == 0 { return 1 }
+    let d = screen.d
+    let ev = XEvent { w: [0u64; 24] }
+    let running = true
+    while running {
+        while X11.pending(d) > 0 {
+            let _ = X11.next_event(d, mut ev)
+            let typ = ev_type(ev)
+            let wid = ev_window(ev)
+            let idx: i64 = -1
+            let j: u64 = 0
+            while j < pins.len() {
+                if pins[j].app.win == wid { idx = j.to_i64() }
+                j += 1u64
+            }
+            if idx < 0 { continue }
+            let i = idx.to_u64()
+            if typ == EVENT_BUTTON_PRESS {
+                let btn = ev_button(ev)
+                if btn == BUTTON_LEFT {
+                    pins[i].dragging = true
+                    pins[i].off_x = ev_x_root(ev).to_i32() - pins[i].x
+                    pins[i].off_y = ev_y_root(ev).to_i32() - pins[i].y
+                    pins[i].dirty = true
+                    let _ = X11.raise_window(d, wid)
+                    let _ = X11.set_input_focus(d, wid, 1, 0)
+                    let _ = X11.flush(d)
+                } else if btn == BUTTON_RIGHT || btn == BUTTON_MIDDLE {
+                    pins[i].closing = true
+                }
+            } else if typ == EVENT_BUTTON_RELEASE {
+                if ev_button(ev) == BUTTON_LEFT {
+                    pins[i].dragging = false
+                    pins[i].dirty = true
+                }
+            } else if typ == EVENT_MOTION_NOTIFY {
+                if pins[i].dragging {
+                    let nx = ev_x_root(ev).to_i32() - pins[i].off_x
+                    let ny = ev_y_root(ev).to_i32() - pins[i].off_y
+                    pins[i].x = nx
+                    pins[i].y = ny
+                    pins[i].app.reposition(nx, ny)
+                }
+            } else if typ == EVENT_KEY_PRESS {
+                let key = lookup_key(ev)
+                if key.keysym == KEY_ESCAPE || key.keysym == 0x71u64 || key.keysym == 0x51u64 {
+                    pins[i].closing = true
+                }
+            } else if typ == EVENT_EXPOSE {
+                pins[i].dirty = true
+            }
+        }
+
+        // Present dirty pins, then reap closed windows.
+        let k: u64 = 0
+        while k < pins.len() {
+            if pins[k].dirty {
+                render_pin(mut pins[k])
+                pins[k].app.present()
+                pins[k].dirty = false
+            }
+            k += 1u64
+        }
+        let survivors: Vec<PinWindow> = Vec.with_capacity(pins.len())
+        for p in move pins {
+            if p.closing {
+                p.app.close()
+            } else {
+                survivors.push(move p)
+            }
+        }
+        pins = survivors
+        if pins.len() == 0 {
+            running = false
+        } else {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    0
+}

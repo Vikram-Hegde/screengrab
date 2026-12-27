@@ -1,0 +1,243 @@
+/// Geometry, colour and in-memory image helpers. Bitmaps are stored as
+/// little-endian ARGB32 pixels (bytes B, G, R, A) because that is the layout
+/// X11 uses for 32-bit ZPixmap and Cairo uses for `CAIRO_FORMAT_ARGB32`.
+/// Everything in ScreenGrab works in BGRA; PNG input/output converts at the edge.
+namespace screengrab
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// Integer rectangle in screen pixels: `(x, y)` is the top-left corner.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub w: i64 = 0
+    pub h: i64 = 0
+}
+
+pub fn i64_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn i64_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+pub fn i64_abs(a: i64) -> i64 { if a < 0 { -a } else { a } }
+pub fn f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+pub fn clampf(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+pub fn f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+pub fn Rect.new(x: i64, y: i64, w: i64, h: i64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.right(r: Rect) -> i64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i64 { r.y + r.h }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+
+/// Smallest rectangle containing both corner points.
+pub fn Rect.from_points(ax: i64, ay: i64, bx: i64, by: i64) -> Rect {
+    let x = i64_min(ax, bx)
+    let y = i64_min(ay, by)
+    Rect { x, y, w: i64_abs(bx - ax), h: i64_abs(by - ay) }
+}
+
+pub fn Rect.contains(r: Rect, x: i64, y: i64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Intersection of `r` with `bounds` (may be empty).
+pub fn Rect.intersect(r: Rect, bounds: Rect) -> Rect {
+    let x1 = i64_max(r.x, bounds.x)
+    let y1 = i64_max(r.y, bounds.y)
+    let x2 = i64_min(r.right(), bounds.right())
+    let y2 = i64_min(r.bottom(), bounds.bottom())
+    if x2 <= x1 || y2 <= y1 { return Rect.new(x1, y1, 0, 0) }
+    Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+}
+
+
+pub fn Rect.translate(r: Rect, dx: i64, dy: i64) -> Rect {
+    Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+
+// ---------------------------------------------------------------------------
+// Colour
+// ---------------------------------------------------------------------------
+
+/// Straight (non-premultiplied) 8-bit sRGB colour.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+pub fn Rgba.of(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba { r, g, b, a: 255 }
+}
+
+pub fn Rgba.alpha(c: Rgba, a: u8) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a }
+}
+
+/// ScreenGrab accent (warm red).
+pub fn color_accent() -> Rgba { Rgba { r: 255, g: 69, b: 58, a: 255 } }
+
+// ---------------------------------------------------------------------------
+// Bitmap
+// ---------------------------------------------------------------------------
+
+/// Owned BGRA image buffer, tightly packed, top row first.
+pub struct Bitmap {
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u8>
+}
+
+pub fn Bitmap.new(w: u64, h: u64) -> Bitmap {
+    Bitmap { w, h, px: Vec.filled(w * h * 4u64, 0u8) }
+}
+
+pub fn Bitmap.duplicate(b: Bitmap) -> Bitmap {
+    let n = b.px.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(b.px[i])
+    }
+    Bitmap { w: b.w, h: b.h, px: out }
+}
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP, QOI or PPM bytes into a BGRA bitmap.
+pub fn Bitmap.decode(bytes: [u8]) -> Bitmap fails { image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let px: Vec<u8> = move img.pixels
+    swap_rb(mut px)
+    Bitmap { w, h, px }
+}
+
+/// Encodes the bitmap as a PNG (RGB or RGBA depending on opacity).
+pub fn Bitmap.encode_png(move b: Bitmap) -> Vec<u8> fails { image.Error } {
+    let w = b.w
+    let h = b.h
+    let px: Vec<u8> = move b.px
+    swap_rb(mut px)
+    image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px })?
+}
+
+fn swap_rb(mut px: Vec<u8>) {
+    let n = px.len()
+    let i: u64 = 0
+    while i + 4u64 <= n {
+        let t = px[i]
+        px[i] = px[i + 2u64]
+        px[i + 2u64] = t
+        i += 4u64
+    }
+}
+
+pub fn Bitmap.get_pixel(b: Bitmap, x: i64, y: i64) -> Rgba {
+    if x < 0 || y < 0 || x >= b.w.to_i64() || y >= b.h.to_i64() {
+        return Rgba { r: 0, g: 0, b: 0, a: 0 }
+    }
+    let at = (y.to_u64() * b.w + x.to_u64()) * 4u64
+    Rgba { r: b.px[at + 2u64], g: b.px[at + 1u64], b: b.px[at], a: b.px[at + 3u64] }
+}
+
+pub fn Bitmap.set_pixel(mut b: Bitmap, x: i64, y: i64, c: Rgba) {
+    if x < 0 || y < 0 || x >= b.w.to_i64() || y >= b.h.to_i64() {
+        return
+    }
+    let at = (y.to_u64() * b.w + x.to_u64()) * 4u64
+    b.px[at] = c.b
+    b.px[at + 1u64] = c.g
+    b.px[at + 2u64] = c.r
+    b.px[at + 3u64] = c.a
+}
+
+pub fn Bitmap.bounds(b: Bitmap) -> Rect {
+    Rect.new(0, 0, b.w.to_i64(), b.h.to_i64())
+}
+
+/// Copies the clamped rectangle `r` out of `b` into a new bitmap.
+pub fn Bitmap.crop(b: Bitmap, r: Rect) -> Bitmap {
+    let c = r.intersect(b.bounds())
+    if c.is_empty() {
+        return Bitmap.new(0, 0)
+    }
+    let out = Bitmap.new(c.w.to_u64(), c.h.to_u64())
+    let row_bytes = c.w.to_u64() * 4u64
+    for y in 0..c.h.to_u64() {
+        let src_at = ((c.y.to_u64() + y) * b.w + c.x.to_u64()) * 4u64
+        let dst_at = y * row_bytes
+        for i in 0..row_bytes {
+            out.px[dst_at + i] = b.px[src_at + i]
+        }
+    }
+    out
+}
+
+/// Returns a copy of `region` (clamped to `src`) with each `block` x `block`
+/// cell replaced by its average colour: the pixelate redaction used by the
+/// Censor tool. Blocks are anchored at the region's top-left corner.
+pub fn Bitmap.pixelated_patch(src: Bitmap, area: Rect, block: u64) -> Bitmap {
+    let r = area.intersect(src.bounds())
+    if r.is_empty() {
+        return Bitmap.new(0, 0)
+    }
+    let bs = if block == 0 { 1 } else { block }
+    let out = Bitmap.new(r.w.to_u64(), r.h.to_u64())
+    let by: i64 = 0
+    while by < r.h {
+        let bh = i64_min(bs.to_i64(), r.h - by)
+        let bx: i64 = 0
+        while bx < r.w {
+            let bw = i64_min(bs.to_i64(), r.w - bx)
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            let sa: u64 = 0
+            for yy in by..by + bh {
+                for xx in bx..bx + bw {
+                    let p = src.get_pixel(r.x + xx, r.y + yy)
+                    sr += p.r.to_u64()
+                    sg += p.g.to_u64()
+                    sb += p.b.to_u64()
+                    sa += p.a.to_u64()
+                }
+            }
+            let cnt = (bw * bh).to_u64()
+            let avg = Rgba {
+                r: (sr / cnt).to_u8(),
+                g: (sg / cnt).to_u8(),
+                b: (sb / cnt).to_u8(),
+                a: (sa / cnt).to_u8(),
+            }
+            for yy in by..by + bh {
+                for xx in bx..bx + bw {
+                    out.set_pixel(xx, yy, avg)
+                }
+            }
+            bx += bs.to_i64()
+        }
+        by += bs.to_i64()
+    }
+    out
+}
+
+/// Blends `over` onto `under` (both straight alpha, conventional sRGB blend).
+/// Used by tests and solid fills where Cairo is not involved.
+pub fn blend_over(under: Rgba, over: Rgba) -> Rgba {
+    let oa = over.a.to_f64() / 255.0
+    let ua = under.a.to_f64() / 255.0
+    let a = oa + ua * (1.0 - oa)
+    if a <= 0.0001 {
+        return Rgba { r: 0, g: 0, b: 0, a: 0 }
+    }
+    let r = (over.r.to_f64() * oa + under.r.to_f64() * ua * (1.0 - oa)) / a
+    let g = (over.g.to_f64() * oa + under.g.to_f64() * ua * (1.0 - oa)) / a
+    let b = (over.b.to_f64() * oa + under.b.to_f64() * ua * (1.0 - oa)) / a
+    Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: (a * 255.0).to_u8() }
+}

@@ -1,0 +1,294 @@
+/// Annotation data model, geometry constraints and rendering. Coordinates are
+/// relative to the top-left corner of the captured region.
+namespace screengrab
+
+@derive(Copy, Eq, Show)
+pub enum Tool {
+    Select
+    Arrow
+    Line
+    Rect
+    Ellipse
+    Pencil
+    Marker
+    Text
+    Number
+    Censor
+}
+
+/// Tools in toolbar order.
+pub fn all_tools() -> [Tool; 10] {
+    [.Select, .Arrow, .Line, .Rect, .Ellipse, .Pencil, .Marker, .Text, .Number, .Censor]
+}
+
+pub fn Tool.name(t: Tool) -> str {
+    match t {
+        .Select => "Select"
+        .Arrow => "Arrow"
+        .Line => "Line"
+        .Rect => "Rectangle"
+        .Ellipse => "Ellipse"
+        .Pencil => "Pencil"
+        .Marker => "Marker"
+        .Text => "Text"
+        .Number => "Number"
+        .Censor => "Censor"
+    }
+}
+
+pub fn Tool.shortcut(t: Tool) -> str {
+    match t {
+        .Select => "V"
+        .Arrow => "A"
+        .Line => "L"
+        .Rect => "R"
+        .Ellipse => "O"
+        .Pencil => "P"
+        .Marker => "M"
+        .Text => "T"
+        .Number => "N"
+        .Censor => "B"
+    }
+}
+
+/// Character that selects the tool (lowercase).
+pub fn Tool.key_char(t: Tool) -> u8 {
+    match t {
+        .Select => 'v'
+        .Arrow => 'a'
+        .Line => 'l'
+        .Rect => 'r'
+        .Ellipse => 'o'
+        .Pencil => 'p'
+        .Marker => 'm'
+        .Text => 't'
+        .Number => 'n'
+        .Censor => 'b'
+    }
+}
+
+
+/// Marker palette (shared by toolbar swatches and default colour).
+pub fn palette() -> [Rgba; 8] {
+    [
+        Rgba { r: 255, g: 59, b: 48, a: 255 },   // red
+        Rgba { r: 255, g: 149, b: 0, a: 255 },   // orange
+        Rgba { r: 255, g: 214, b: 10, a: 255 },  // yellow
+        Rgba { r: 48, g: 209, b: 88, a: 255 },   // green
+        Rgba { r: 10, g: 132, b: 255, a: 255 },  // blue
+        Rgba { r: 191, g: 90, b: 242, a: 255 },  // purple
+        Rgba { r: 255, g: 255, b: 255, a: 255 }, // white
+        Rgba { r: 20, g: 20, b: 22, a: 255 },    // black
+    ]
+}
+
+/// Stroke widths for the three size presets (S, M, L).
+pub fn stroke_size(idx: u64) -> f64 {
+    match idx {
+        0 => 3.0
+        1 => 5.0
+        _ => 8.0
+    }
+}
+
+/// Font sizes for the three size presets.
+pub fn text_size(idx: u64) -> f64 {
+    match idx {
+        0 => 18.0
+        1 => 26.0
+        _ => 36.0
+    }
+}
+
+/// Number-marker radius for the three size presets.
+pub fn number_radius(idx: u64) -> f64 {
+    match idx {
+        0 => 14.0
+        1 => 18.0
+        _ => 23.0
+    }
+}
+
+/// Pixel block size used by the Censor tool.
+pub const CENSOR_BLOCK: u64 = 14
+
+@derive(Copy, Show)
+pub struct Point {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// One annotation. Unused fields stay at their defaults; `points` carries
+/// Pencil/Marker strokes and `text`/`number` carry the Text/Number payloads.
+pub struct Annotation {
+    pub tool: Tool
+    pub color: Rgba
+    pub width: f64
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub text: str = ""
+    pub points: Vec<Point>
+    pub number: u32 = 0
+}
+
+pub fn Annotation.make(tool: Tool, color: Rgba, width: f64) -> Annotation {
+    Annotation { tool, color, width, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, text: "", points: [], number: 0 }
+}
+
+/// Deep copy of an annotation (Vec and text are owned).
+pub fn Annotation.duplicate(a: Annotation) -> Annotation {
+    let pts: Vec<Point> = Vec.with_capacity(a.points.len())
+    for p in a.points {
+        pts.push(p)
+    }
+    Annotation {
+        tool: a.tool,
+        color: a.color,
+        width: a.width,
+        x1: a.x1,
+        y1: a.y1,
+        x2: a.x2,
+        y2: a.y2,
+        text: a.text.clone(),
+        points: pts,
+        number: a.number,
+    }
+}
+
+pub fn clone_annotations(xs: Vec<Annotation>) -> Vec<Annotation> {
+    let out: Vec<Annotation> = Vec.with_capacity(xs.len())
+    for a in xs {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Highest number used by a Number annotation so far (0 when none).
+pub fn max_number(xs: Vec<Annotation>) -> u32 {
+    let m: u32 = 0
+    for a in xs {
+        if a.tool is .Number && a.number > m {
+            m = a.number
+        }
+    }
+    m
+}
+
+/// Applies the Shift constraint to a draft being dragged: squares for
+/// Rect/Ellipse/Censor and 45-degree increments for Line/Arrow.
+pub fn constrain_draft(mut a: Annotation, shift: bool) {
+    if !shift { return }
+    match a.tool {
+        .Rect | .Ellipse | .Censor => {
+            let dx = a.x2 - a.x1
+            let dy = a.y2 - a.y1
+            let side = f64_max(dx.abs(), dy.abs())
+            a.x2 = if dx < 0.0 { a.x1 - side } else { a.x1 + side }
+            a.y2 = if dy < 0.0 { a.y1 - side } else { a.y1 + side }
+        },
+        .Line | .Arrow => {
+            let dx = a.x2 - a.x1
+            let dy = a.y2 - a.y1
+            let ax = dx.abs()
+            let ay = dy.abs()
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+            if ax > ay * 2.0 {
+                a.y2 = a.y1
+            } else if ay > ax * 2.0 {
+                a.x2 = a.x1
+            } else {
+                let d = f64_max(ax, ay)
+                a.x2 = a.x1 + sx * d
+                a.y2 = a.y1 + sy * d
+            }
+        },
+        _ => {}
+    }
+}
+
+fn draw_polyline(mut c: Canvas, pts: Vec<Point>, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    if pts.len() == 0 { return }
+    if pts.len() == 1 {
+        c.circle(pts[0].x, pts[0].y, width / 2.0, col, alpha)
+        return
+    }
+    Cr.new_path(c.cr)
+    Cr.move_to(c.cr, pts[0].x, pts[0].y)
+    for i in 1..pts.len() {
+        Cr.line_to(c.cr, pts[i].x, pts[i].y)
+    }
+    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, col.a.to_f64() / 255.0 * alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.set_line_join(c.cr, JOIN_ROUND)
+    Cr.stroke(c.cr)
+}
+
+/// Draws one annotation onto `c` in region-local coordinates. `base` is the
+/// unannotated region image (needed by Censor to sample pixels).
+pub fn draw_annotation(mut c: Canvas, a: Annotation, base: Bitmap) needs { Cr } {
+    match a.tool {
+        .Select => {},
+        .Line => c.line(a.x1, a.y1, a.x2, a.y2, a.width, a.color, 1.0),
+        .Arrow => c.arrow(a.x1, a.y1, a.x2, a.y2, a.width, a.color, 1.0, false),
+        .Rect => {
+            let x = f64_min(a.x1, a.x2)
+            let y = f64_min(a.y1, a.y2)
+            let w = (a.x2 - a.x1).abs()
+            let h = (a.y2 - a.y1).abs()
+            if w > 0.1 && h > 0.1 {
+                c.stroke_round_rect(x, y, w, h, 2.0, a.width, a.color, 1.0)
+            }
+        },
+        .Ellipse => {
+            let cx = (a.x1 + a.x2) / 2.0
+            let cy = (a.y1 + a.y2) / 2.0
+            c.ellipse_stroke(cx, cy, (a.x2 - a.x1).abs() / 2.0, (a.y2 - a.y1).abs() / 2.0, a.width, a.color, 1.0)
+        },
+        .Pencil => draw_polyline(mut c, a.points, a.width, a.color, 1.0),
+        .Marker => draw_polyline(mut c, a.points, a.width * 4.0, a.color, 0.38),
+        .Text => {
+            if a.text.len() > 0 {
+                c.text_shadow(a.x1, a.y1 + a.width, a.width, a.text, a.color, 1.0, true)
+            }
+        },
+        .Number => {
+            let lum = (a.color.r.to_u64() * 299u64 + a.color.g.to_u64() * 587u64 + a.color.b.to_u64() * 114u64) / 1000u64
+            let label_col = if lum > 150u64 { color_ink() } else { color_white() }
+            c.circle(a.x1, a.y1, a.width + 1.8, color_black(), 0.30)
+            c.circle(a.x1, a.y1, a.width, a.color, 1.0)
+            if lum > 150u64 {
+                c.ring(a.x1, a.y1, a.width + 1.0, 1.2, color_black(), 0.28)
+            } else {
+                c.ring(a.x1, a.y1, a.width + 0.6, 1.6, color_white(), 0.62)
+            }
+            let label = std.text.show(a.number)
+            c.text_mid_centered(a.x1, a.y1, a.width * 1.05, label, label_col, 1.0, true)
+        },
+        .Censor => {
+            let rx = f64_min(a.x1, a.x2)
+            let ry = f64_min(a.y1, a.y2)
+            let rw = (a.x2 - a.x1).abs()
+            let rh = (a.y2 - a.y1).abs()
+            if rw < 1.0 || rh < 1.0 { return }
+            let rect = Rect.new(rx.round().to_i64(), ry.round().to_i64(), rw.round().to_i64(), rh.round().to_i64())
+            let patch = base.pixelated_patch(rect, CENSOR_BLOCK)
+            if patch.w == 0 || patch.h == 0 { return }
+            c.draw_bitmap(patch, rect.x.to_f64(), rect.y.to_f64(), 1.0)
+        },
+    }
+}
+
+/// Flattens the base image and all annotations into a new bitmap (used for
+/// clipboard, saving and pinning).
+pub fn flatten(base: Bitmap, annotations: Vec<Annotation>) -> Bitmap needs { Cr } {
+    let c = Canvas.new(base.w.to_u32(), base.h.to_u32())
+    c.draw_bitmap(base, 0.0, 0.0, 1.0)
+    for a in annotations {
+        draw_annotation(mut c, a, base)
+    }
+    c.into_bitmap()
+}

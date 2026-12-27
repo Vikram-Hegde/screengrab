@@ -1,0 +1,1637 @@
+/// In-place annotation editor: frozen dimmed desktop with the captured region
+/// bright, a floating two-row toolbar, nine tools, undo/redo, copy/save/pin.
+namespace screengrab
+
+@derive(Copy, Eq)
+pub enum EditorButton {
+    Tool(Tool)
+    Undo
+    Redo
+    Copy
+    Save
+    Pin
+    Color(u64)
+    Size(u64)
+}
+
+@derive(Copy)
+pub struct ToolbarItem {
+    pub id: EditorButton
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Populated layout for the toolbar (computed once per editor session).
+pub struct ToolbarLayout {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub items: Vec<ToolbarItem>
+}
+
+pub fn EditorButton.same(a: EditorButton, b: EditorButton) -> bool {
+    match a {
+        .Tool(t) => match b { .Tool(u) => t == u, _ => false },
+        .Undo => b is .Undo,
+        .Redo => b is .Redo,
+        .Copy => b is .Copy,
+        .Save => b is .Save,
+        .Pin => b is .Pin,
+        .Color(i) => match b { .Color(j) => i == j, _ => false },
+        .Size(i) => match b { .Size(j) => i == j, _ => false },
+    }
+}
+
+pub const TOOLBAR_W: f64 = 732.0;
+pub const TOOLBAR_H: f64 = 88.0;
+
+
+/// Bounds the toolbar should stay inside: the monitor that fully contains the
+/// selection, or the whole screen when the selection spans monitors.
+pub fn toolbar_bounds(monitors: Vec<Rect>, area: Rect, screen_w: u64, screen_h: u64) -> Rect {
+    monitor_for_area(monitors, area, screen_w.to_i64(), screen_h.to_i64())
+}
+
+/// Computes where the toolbar floats (below the selection, above it, or inside
+/// its bottom edge when there is no room) within `bounds` and the hit rectangle
+/// of every item. Keeping `bounds` to the selection's monitor stops the toolbar
+/// from spilling onto a neighbouring monitor (and over its top bar).
+pub fn build_toolbar(area: Rect, bounds: Rect) -> ToolbarLayout {
+    let bx = bounds.x.to_f64()
+    let by = bounds.y.to_f64()
+    let bw = bounds.w.to_f64()
+    let bh = bounds.h.to_f64()
+    let min_x = bx + 8.0
+    let max_x = f64_max(bx + bw - TOOLBAR_W - 8.0, min_x)
+    let min_y = by + 8.0
+    let max_y = f64_max(by + bh - TOOLBAR_H - 8.0, min_y)
+
+    let x = clampf(area.x.to_f64() + area.w.to_f64() / 2.0 - TOOLBAR_W / 2.0, min_x, max_x)
+    let y_below = area.bottom().to_f64() + 12.0
+    let y_above = area.y.to_f64() - TOOLBAR_H - 12.0
+    let y = y_below
+    if y_below + TOOLBAR_H > by + bh - 8.0 {
+        if y_above >= by + 8.0 {
+            y = y_above
+        } else {
+            y = area.bottom().to_f64() - TOOLBAR_H - 14.0
+        }
+    }
+    let y = clampf(y, min_y, max_y)
+
+    let items: Vec<ToolbarItem> = Vec.with_capacity(28)
+    let y1 = y + 10.0
+    let tools = all_tools()
+    for i in 0..tools.len() {
+        items.push(ToolbarItem {
+            id: EditorButton.Tool(tools[i]),
+            x: x + 10.0 + i.to_f64() * 40.0,
+            y: y1,
+            w: 36.0,
+            h: 36.0,
+        })
+    }
+    items.push(ToolbarItem { id: .Undo, x: x + 423.0, y: y1, w: 36.0, h: 36.0 })
+    items.push(ToolbarItem { id: .Redo, x: x + 463.0, y: y1, w: 36.0, h: 36.0 })
+    items.push(ToolbarItem { id: .Copy, x: x + 519.0, y: y1, w: 70.0, h: 36.0 })
+    items.push(ToolbarItem { id: .Save, x: x + 595.0, y: y1, w: 64.0, h: 36.0 })
+    items.push(ToolbarItem { id: .Pin, x: x + 665.0, y: y1, w: 56.0, h: 36.0 })
+    let y2 = y + 53.0
+    for i in 0..8u64 {
+        items.push(ToolbarItem { id: EditorButton.Color(i), x: x + 14.0 + i.to_f64() * 28.0, y: y2, w: 24.0, h: 28.0 })
+    }
+    for i in 0..3u64 {
+        items.push(ToolbarItem { id: EditorButton.Size(i), x: x + 256.0 + i.to_f64() * 36.0, y: y2, w: 32.0, h: 28.0 })
+    }
+    ToolbarLayout { x, y, w: TOOLBAR_W, h: TOOLBAR_H, items }
+}
+
+@derive(Copy, Eq)
+priv enum EditDrag {
+    None
+    Move
+    Resize
+    Endpoint
+    Radius
+    MoveArea
+    ResizeArea
+}
+
+/// Undo/redo entry: the capture area and annotations at a point in time.
+priv struct Snapshot {
+    area: Rect
+    annotations: Vec<Annotation>
+}
+
+/// The full editor state for one capture session.
+pub struct Editor {
+    shot: Bitmap
+    base: Bitmap
+    area: Rect
+    screen_w: u64
+    screen_h: u64
+    monitors: Vec<Rect>
+    annotations: Vec<Annotation>
+    undo: Vec<Snapshot>
+    redo: Vec<Snapshot>
+    has_draft: bool
+    draft: Annotation
+    tool: Tool
+    color_idx: u64
+    size_idx: u64
+    text_active: bool
+    text_buf: str
+    text_x: f64
+    text_y: f64
+    mouse_x: i64
+    mouse_y: i64
+    hover: Option<EditorButton>
+    pressed: Option<EditorButton>
+    toolbar: ToolbarLayout
+    toast: Option<str>
+    toast_until: i64
+    cursor_shape: u32
+    show_help: bool
+    sel_idx: Option<u64>
+    edit_drag: EditDrag
+    edit_origin: Annotation
+    edit_box: FBox
+    edit_handle: Handle
+    edit_press_x: f64
+    edit_press_y: f64
+    edit_off_x: f64
+    edit_off_y: f64
+    edit_changed: bool
+    hover_edit_handle: Handle
+    hover_edit_inside: bool
+    area_origin: Rect
+    hover_area_handle: Handle
+    hover_area_inside: bool
+    config: OutputConfig
+}
+
+pub enum EditorResult {
+    Cancelled
+    Copied { w: u64, h: u64 }
+    Saved { path: str, w: u64, h: u64 }
+    Pinned { image: Bitmap, x: i32, y: i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Model helpers
+// ---------------------------------------------------------------------------
+
+fn take_snapshot(e: Editor) -> Snapshot {
+    Snapshot { area: e.area, annotations: clone_annotations(e.annotations) }
+}
+
+fn push_undo(mut e: Editor) {
+    e.undo.push(take_snapshot(e))
+    e.redo.clear()
+}
+
+fn clear_edit_selection(mut e: Editor) {
+    e.sel_idx = .None
+    e.edit_drag = EditDrag.None
+    e.edit_handle = Handle.None
+    e.edit_changed = false
+    e.hover_edit_handle = Handle.None
+    e.hover_edit_inside = false
+    e.hover_area_handle = Handle.None
+    e.hover_area_inside = false
+}
+
+fn apply_snapshot(mut e: Editor, move snap: Snapshot) {
+    e.area = snap.area
+    e.base = e.shot.crop(snap.area)
+    e.annotations = snap.annotations
+    let tb = toolbar_bounds(e.monitors, snap.area, e.screen_w, e.screen_h)
+    e.toolbar = build_toolbar(snap.area, tb)
+    e.has_draft = false
+    e.text_active = false
+    e.text_buf = ""
+    clear_edit_selection(mut e)
+}
+
+fn undo(mut e: Editor) {
+    if e.undo.is_empty() { return }
+    let prev = try { e.undo.pop()? } catch { std.NotFound { .. } => return }
+    let cur = take_snapshot(e)
+    e.redo.push(cur)
+    apply_snapshot(mut e, move prev)
+}
+
+fn redo(mut e: Editor) {
+    if e.redo.is_empty() { return }
+    let next = try { e.redo.pop()? } catch { std.NotFound { .. } => return }
+    let cur = take_snapshot(e)
+    e.undo.push(cur)
+    apply_snapshot(mut e, move next)
+}
+
+fn full_screen_box(e: Editor) -> Rect {
+    Rect.new(0, 0, e.screen_w.to_i64(), e.screen_h.to_i64())
+}
+
+/// Changes the captured area inside the editor. Annotations keep their pixels:
+/// their region-local coordinates shift by the area origin delta, and the base
+/// image is re-cropped from the frozen full-screen capture.
+fn apply_area(mut e: Editor, new_area: Rect) {
+    let dx = (e.area.x - new_area.x).to_f64()
+    let dy = (e.area.y - new_area.y).to_f64()
+    e.area = new_area
+    e.base = e.shot.crop(new_area)
+    if dx != 0.0 || dy != 0.0 {
+        e.annotations = shifted_annotations(e.annotations, dx, dy)
+        e.text_x += dx
+        e.text_y += dy
+    }
+    let tb = toolbar_bounds(e.monitors, new_area, e.screen_w, e.screen_h)
+    e.toolbar = build_toolbar(new_area, tb)
+}
+
+fn toast(mut e: Editor, msg: str) needs { std.sys.Clock } {
+    e.toast = .Some(msg.clone())
+    e.toast_until = std.time.wall_ns() + 3_000_000_000i64
+}
+
+fn tool_tip(t: Tool) -> str {
+    match t {
+        .Select => "Move area or object · Del deletes"
+        .Arrow => "Drag · Shift snaps 45°"
+        .Line => "Drag · Shift snaps 45°"
+        .Rect => "Drag · Shift = square"
+        .Ellipse => "Drag · Shift = circle"
+        .Pencil => "Drag to draw freehand"
+        .Marker => "Drag to highlight"
+        .Text => "Click, type, Enter commits"
+        .Number => "Click to place next number"
+        .Censor => "Drag to pixelate private info"
+    }
+}
+
+fn pop_char(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len()
+    if end == 0 { return s.clone() }
+    let i = end - 1u64
+    while i > 0 && (bs[i] & 0xc0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    std.text.from_utf8_slice(bs[0..i]) ?? ""
+}
+
+fn printable(text: str) -> bool {
+    if text.len() == 0 { return false }
+    text.byte(0) >= 0x20u8
+}
+
+fn palette_color(idx: u64) -> Rgba {
+    let p = palette()
+    p[if idx > 7u64 { 7u64 } else { idx }]
+}
+
+fn set_tool(mut e: Editor, t: Tool) {
+    if e.text_active { commit_text(mut e) }
+    clear_edit_selection(mut e)
+    e.tool = t
+    e.has_draft = false
+}
+
+fn cycle_tool(mut e: Editor, back: bool) {
+    if e.text_active { commit_text(mut e) }
+    let tools = all_tools()
+    let n = tools.len()
+    let idx: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if tools[i] == e.tool { idx = i }
+        i += 1u64
+    }
+    let next = if back { (idx + n - 1u64) % n } else { (idx + 1u64) % n }
+    set_tool(mut e, tools[next])
+}
+
+fn commit_text(mut e: Editor) {
+    if !e.text_active { return }
+    e.text_active = false
+    if e.text_buf.len() > 0 {
+        push_undo(mut e)
+        let a = Annotation.make(.Text, palette_color(e.color_idx), text_size(e.size_idx))
+        a.x1 = e.text_x
+        a.y1 = e.text_y
+        a.text = e.text_buf.clone()
+        e.annotations.push(a)
+    }
+    e.text_buf = ""
+}
+
+fn item_at(e: Editor, x: i64, y: i64) -> Option<EditorButton> {
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    for it in e.toolbar.items {
+        if fx >= it.x && fx < it.x + it.w && fy >= it.y && fy < it.y + it.h {
+            return .Some(it.id)
+        }
+    }
+    .None
+}
+
+fn in_panel(e: Editor, x: i64, y: i64) -> bool {
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    fx >= e.toolbar.x && fx < e.toolbar.x + e.toolbar.w && fy >= e.toolbar.y && fy < e.toolbar.y + e.toolbar.h
+}
+
+fn in_region(e: Editor, x: i64, y: i64) -> bool {
+    e.area.contains(x, y)
+}
+
+fn desired_cursor(e: Editor) -> u32 {
+    if e.show_help { return XC_LEFT_PTR }
+    if e.hover is .Some(_) || in_panel(e, e.mouse_x, e.mouse_y) {
+        return XC_LEFT_PTR
+    }
+    if e.tool is .Select {
+        if e.edit_drag is .Move || e.edit_drag is .MoveArea {
+            return XC_FLEUR
+        }
+        if e.edit_drag is .Resize || e.edit_drag is .ResizeArea || e.edit_drag is .Endpoint || e.edit_drag is .Radius {
+            return handle_cursor(e.edit_handle)
+        }
+        if e.hover_edit_handle != .None {
+            return handle_cursor(e.hover_edit_handle)
+        }
+        if e.hover_area_handle != .None {
+            return handle_cursor(e.hover_area_handle)
+        }
+        if e.hover_edit_inside || e.hover_area_inside {
+            return XC_FLEUR
+        }
+        return XC_LEFT_PTR
+    }
+    if in_region(e, e.mouse_x, e.mouse_y) {
+        if e.tool is .Text || e.text_active {
+            return XC_XTERM
+        }
+        return XC_CROSSHAIR
+    }
+    XC_LEFT_PTR
+}
+
+fn press_canvas(mut e: Editor, x: i64, y: i64) {
+    if e.tool is .Select {
+        press_select(mut e, x, y)
+        return
+    }
+    if e.text_active {
+        let was_typing = e.text_buf.len() > 0
+        commit_text(mut e)
+        let _ = was_typing
+    }
+    if !in_region(e, x, y) { return }
+    let fx = (x - e.area.x).to_f64()
+    let fy = (y - e.area.y).to_f64()
+    if e.tool is .Text {
+        e.text_active = true
+        e.text_buf = ""
+        e.text_x = fx
+        e.text_y = fy
+        return
+    }
+    if e.tool is .Number {
+        push_undo(mut e)
+        let a = Annotation.make(.Number, palette_color(e.color_idx), number_radius(e.size_idx))
+        a.x1 = fx
+        a.y1 = fy
+        a.number = max_number(e.annotations) + 1u32
+        e.annotations.push(a)
+        return
+    }
+    let a = Annotation.make(e.tool, palette_color(e.color_idx), stroke_size(e.size_idx))
+    a.x1 = fx
+    a.y1 = fy
+    a.x2 = fx
+    a.y2 = fy
+    match e.tool {
+        .Pencil | .Marker => a.points.push(Point { x: fx, y: fy }),
+        _ => {}
+    }
+    e.draft = a
+    e.has_draft = true
+}
+
+fn local_coords(e: Editor, x: i64, y: i64) -> (f64, f64) {
+    ((x - e.area.x).to_f64(), (y - e.area.y).to_f64())
+}
+
+fn update_select_hover(mut e: Editor, x: i64, y: i64) {
+    let (lx, ly) = local_coords(e, x, y)
+    e.hover_area_handle = hit_handle(e.area, x, y, 10)
+    e.hover_area_inside = e.area.contains(x, y)
+    match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => {
+            let a = e.annotations[i]
+            e.hover_edit_handle = hit_annotation_handle(a, lx, ly, 10.0)
+            let on_shape = e.hover_edit_handle == .None && annotation_hit(a, lx, ly, 3.0)
+            if on_shape {
+                e.hover_edit_inside = true
+            } else if e.hover_edit_handle == .None {
+                e.hover_edit_inside = pick_annotation(e.annotations, lx, ly, 3.0) is .Some(_)
+            } else {
+                e.hover_edit_inside = false
+            }
+        },
+        _ => {
+            e.hover_edit_handle = Handle.None
+            e.hover_edit_inside = pick_annotation(e.annotations, lx, ly, 3.0) is .Some(_)
+        },
+    }
+}
+
+fn press_select(mut e: Editor, x: i64, y: i64) {
+    e.has_draft = false
+    let (lx, ly) = local_coords(e, x, y)
+    // 1. Handles of the currently selected annotation.
+    match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => {
+            let a = e.annotations[i]
+            let h = hit_annotation_handle(a, lx, ly, 10.0)
+            if h != .None {
+                e.edit_origin = a.duplicate()
+                e.edit_box = annotation_box(a)
+                e.edit_handle = h
+                e.edit_press_x = lx
+                e.edit_press_y = ly
+                e.edit_off_x = 0.0
+                e.edit_off_y = 0.0
+                e.edit_changed = false
+                match a.tool {
+                    .Number => e.edit_drag = EditDrag.Radius,
+                    .Line | .Arrow => e.edit_drag = EditDrag.Endpoint,
+                    _ => {
+                        e.edit_drag = EditDrag.Resize
+                        let (nx, ny) = handle_point_f(e.edit_box, h)
+                        e.edit_off_x = lx - nx
+                        e.edit_off_y = ly - ny
+                    },
+                }
+                e.hover_edit_handle = h
+                e.hover_edit_inside = false
+                return
+            }
+        },
+        _ => {}
+    }
+    // 2. Capture-area handles on the region border (root coordinates).
+    let rh = hit_handle(e.area, x, y, 10)
+    if rh != .None {
+        clear_edit_selection(mut e)
+        e.area_origin = e.area
+        e.edit_handle = rh
+        e.edit_press_x = x.to_f64()
+        e.edit_press_y = y.to_f64()
+        e.edit_off_x = 0.0
+        e.edit_off_y = 0.0
+        e.edit_changed = false
+        e.edit_drag = EditDrag.ResizeArea
+        e.hover_area_handle = rh
+        e.hover_area_inside = true
+        return
+    }
+    // 3. An annotation under the cursor.
+    match pick_annotation(e.annotations, lx, ly, 3.0) {
+        .Some(i) => {
+            clear_edit_selection(mut e)
+            e.sel_idx = .Some(i)
+            e.edit_origin = e.annotations[i].duplicate()
+            e.edit_box = annotation_box(e.annotations[i])
+            e.edit_handle = Handle.None
+            e.edit_press_x = lx
+            e.edit_press_y = ly
+            e.edit_changed = false
+            e.edit_drag = EditDrag.Move
+            e.hover_edit_handle = Handle.None
+            e.hover_edit_inside = true
+            e.hover_area_handle = .None
+            e.hover_area_inside = true
+        },
+        .None => {
+            clear_edit_selection(mut e)
+            if e.area.contains(x, y) {
+                // 4. Empty space inside the capture area: drag to move the area.
+                e.area_origin = e.area
+                e.edit_press_x = x.to_f64()
+                e.edit_press_y = y.to_f64()
+                e.edit_changed = false
+                e.edit_drag = EditDrag.MoveArea
+                e.hover_area_inside = true
+            }
+        },
+    }
+}
+
+fn motion_select(mut e: Editor, x: i64, y: i64) {
+    let full = full_screen_box(e)
+    if e.edit_drag is .MoveArea {
+        let dx = x - e.edit_press_x.to_i64()
+        let dy = y - e.edit_press_y.to_i64()
+        let na = move_selection(e.area_origin, dx, dy, full)
+        if na.x != e.area.x || na.y != e.area.y {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            apply_area(mut e, na)
+        }
+        return
+    }
+    if e.edit_drag is .ResizeArea {
+        let na = resize_selection(e.area_origin, e.edit_handle, x, y, full)
+        if na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            apply_area(mut e, na)
+        }
+        return
+    }
+    let idx = match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => i,
+        _ => return,
+    }
+    let (lx, ly) = local_coords(e, x, y)
+    let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
+    if e.edit_drag is .Move {
+        let (dx, dy) = clamp_move(e.edit_box, lx - e.edit_press_x, ly - e.edit_press_y, bounds)
+        if (dx != 0.0 || dy != 0.0) && !e.edit_changed {
+            push_undo(mut e)
+            e.edit_changed = true
+        }
+        e.annotations[idx] = moved_annotation(e.edit_origin, dx, dy)
+    } else if e.edit_drag is .Resize {
+        let nb = resize_box_f(e.edit_box, e.edit_handle, lx - e.edit_off_x, ly - e.edit_off_y, bounds)
+        let changed = (nb.x - e.edit_box.x).abs() > 0.001 || (nb.y - e.edit_box.y).abs() > 0.001
+            || (nb.w - e.edit_box.w).abs() > 0.001 || (nb.h - e.edit_box.h).abs() > 0.001
+        if changed && !e.edit_changed {
+            push_undo(mut e)
+            e.edit_changed = true
+        }
+        e.annotations[idx] = resized_annotation(e.edit_origin, e.edit_box, nb, e.edit_handle)
+    } else if e.edit_drag is .Endpoint {
+        let na = moved_endpoint(e.edit_origin, e.edit_handle, lx, ly, bounds)
+        let cur = e.annotations[idx]
+        let changed = (na.x1 - cur.x1).abs() > 0.001 || (na.y1 - cur.y1).abs() > 0.001
+            || (na.x2 - cur.x2).abs() > 0.001 || (na.y2 - cur.y2).abs() > 0.001
+        if changed {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            e.annotations[idx] = na
+        }
+    } else if e.edit_drag is .Radius {
+        let na = resized_number(e.edit_origin, lx, ly, bounds)
+        let cur = e.annotations[idx]
+        if (na.width - cur.width).abs() > 0.001 {
+            if !e.edit_changed {
+                push_undo(mut e)
+                e.edit_changed = true
+            }
+            e.annotations[idx] = na
+        }
+    }
+}
+
+fn release_select(mut e: Editor, x: i64, y: i64) {
+    if e.edit_drag != .None {
+        motion_select(mut e, x, y)
+        e.edit_drag = EditDrag.None
+        e.edit_changed = false
+    }
+    update_select_hover(mut e, x, y)
+}
+
+fn delete_selected(mut e: Editor) {
+    match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => {
+            push_undo(mut e)
+            let rest = without_annotation(e.annotations, i)
+            e.annotations = rest
+            clear_edit_selection(mut e)
+        },
+        _ => {}
+    }
+}
+
+fn nudge_selected(mut e: Editor, dx: f64, dy: f64) {
+    let idx = match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => i,
+        _ => return,
+    }
+    let b = annotation_box(e.annotations[idx])
+    let bounds = FBox.new(0.0, 0.0, e.area.w.to_f64(), e.area.h.to_f64())
+    let (cdx, cdy) = clamp_move(b, dx, dy, bounds)
+    if cdx != 0.0 || cdy != 0.0 {
+        push_undo(mut e)
+        e.annotations[idx] = moved_annotation(e.annotations[idx], cdx, cdy)
+    }
+}
+
+fn restyle_selected_color(mut e: Editor, c: Rgba) {
+    match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => {
+            push_undo(mut e)
+            e.annotations[i] = recolored_annotation(e.annotations[i], c)
+        },
+        _ => {}
+    }
+}
+
+fn restyle_selected_size(mut e: Editor, idx: u64) {
+    match e.sel_idx {
+        .Some(i) if i < e.annotations.len() => {
+            push_undo(mut e)
+            e.annotations[i] = resized_annotation_preset(e.annotations[i], idx)
+        },
+        _ => {}
+    }
+}
+
+fn motion_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
+    if !e.has_draft { return }
+    let rw = e.area.w.to_f64()
+    let rh = e.area.h.to_f64()
+    let fx = clampf((x - e.area.x).to_f64(), 0.0, rw)
+    let fy = clampf((y - e.area.y).to_f64(), 0.0, rh)
+    match e.tool {
+        .Pencil | .Marker => {
+            let n = e.draft.points.len()
+            if n > 0 {
+                let last = e.draft.points[n - 1u64]
+                if (fx - last.x).abs() + (fy - last.y).abs() >= 1.5 {
+                    e.draft.points.push(Point { x: fx, y: fy })
+                }
+            } else {
+                e.draft.points.push(Point { x: fx, y: fy })
+            }
+        },
+        _ => {
+            e.draft.x2 = fx
+            e.draft.y2 = fy
+            if shift {
+                let a = e.draft.duplicate()
+                constrain_draft(mut a, true)
+                e.draft = a
+            }
+        },
+    }
+}
+
+fn release_canvas(mut e: Editor, x: i64, y: i64, shift: bool) {
+    if !e.has_draft { return }
+    motion_canvas(mut e, x, y, shift)
+    let dx = (e.draft.x2 - e.draft.x1).abs()
+    let dy = (e.draft.y2 - e.draft.y1).abs()
+    let keep = match e.tool {
+        .Pencil | .Marker => e.draft.points.len() >= 2,
+        .Rect | .Ellipse | .Censor => dx >= 3.0 && dy >= 3.0,
+        _ => dx + dy >= 4.0,
+    }
+    if keep {
+        push_undo(mut e)
+        let a = e.draft.duplicate()
+        e.annotations.push(a)
+    }
+    e.has_draft = false
+}
+
+fn encode_current(e: Editor) -> Option<(Vec<u8>, u64, u64)> needs { Cr } {
+    let img = flatten(e.base, e.annotations)
+    let w = img.w
+    let h = img.h
+    let png = try { img.encode_png()? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+    }
+    .Some((png, w, h))
+}
+
+fn do_copy(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if e.text_active { commit_text(mut e) }
+    let .Some((png, w, h)) = encode_current(e) else {
+        toast(mut e, "Could not encode the image")
+        return .None
+    }
+    if copy_png(png) {
+        return .Some(EditorResult.Copied { w, h })
+    }
+    toast(mut e, "Copy failed — is xclip installed and DISPLAY set?")
+    .None
+}
+
+fn do_save(mut e: Editor) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if e.text_active { commit_text(mut e) }
+    let .Some((png, w, h)) = encode_current(e) else {
+        toast(mut e, "Could not encode the image")
+        return .None
+    }
+    let path = if e.config.save_path.len() > 0 {
+        e.config.save_path.clone()
+    } else {
+        unique_path(state_path_join(e.config.save_dir, e.config.file_name))
+    }
+    let saved = try {
+        save_png(path, png, w, h)?
+    } catch {
+        std.sys.IoError { .. } => {
+            toast(mut e, "Save failed — check folder permissions")
+            return .None
+        },
+    }
+    .Some(EditorResult.Saved { path: saved, w, h })
+}
+
+fn do_pin(mut e: Editor) -> Option<EditorResult> needs { Cr } {
+    if e.text_active { commit_text(mut e) }
+    let img = flatten(e.base, e.annotations)
+    .Some(EditorResult.Pinned { image: img, x: e.area.x.to_i32(), y: e.area.y.to_i32() })
+}
+
+fn trigger(mut e: Editor, btn: EditorButton) -> Option<EditorResult> needs { Cr, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match btn {
+        .Tool(t) => set_tool(mut e, t),
+        .Color(i) => {
+            e.color_idx = i
+            if e.has_draft {
+                e.draft.color = palette_color(i)
+            } else {
+                restyle_selected_color(mut e, palette_color(i))
+            }
+        },
+        .Size(i) => {
+            e.size_idx = i
+            if e.has_draft {
+                match e.tool {
+                    .Number => e.draft.width = number_radius(i),
+                    .Text => e.draft.width = text_size(i),
+                    _ => e.draft.width = stroke_size(i),
+                }
+            } else {
+                restyle_selected_size(mut e, i)
+            }
+        },
+        .Undo => undo(mut e),
+        .Redo => redo(mut e),
+        .Copy => return do_copy(mut e),
+        .Save => return do_save(mut e),
+        .Pin => return do_pin(mut e),
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn draw_icon_tool(mut c: Canvas, t: Tool, cx: f64, cy: f64, col: Rgba, a: f64) needs { Cr } {
+    match t {
+        .Select => {
+            Cr.new_path(c.cr)
+            Cr.move_to(c.cr, cx - 6.0, cy - 9.0)
+            Cr.line_to(c.cr, cx - 6.0, cy + 7.2)
+            Cr.line_to(c.cr, cx - 1.6, cy + 3.2)
+            Cr.line_to(c.cr, cx + 1.4, cy + 9.4)
+            Cr.line_to(c.cr, cx + 4.0, cy + 8.2)
+            Cr.line_to(c.cr, cx + 1.0, cy + 2.2)
+            Cr.line_to(c.cr, cx + 6.0, cy + 2.2)
+            Cr.close_path(c.cr)
+            Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, a)
+            Cr.fill(c.cr)
+        },
+        .Arrow => c.arrow(cx - 8.0, cy + 8.0, cx + 8.0, cy - 8.0, 2.3, col, a, false),
+        .Line => c.line(cx - 8.0, cy + 8.0, cx + 8.0, cy - 8.0, 2.2, col, a),
+        .Rect => c.stroke_round_rect(cx - 8.0, cy - 7.0, 16.0, 14.0, 2.5, 2.0, col, a),
+        .Ellipse => c.ellipse_stroke(cx, cy, 8.5, 6.5, 2.0, col, a),
+        .Pencil => {
+            c.line(cx - 8.0, cy + 7.0, cx - 3.0, cy + 1.0, 2.0, col, a)
+            c.line(cx - 3.0, cy + 1.0, cx + 1.5, cy + 4.5, 2.0, col, a)
+            c.line(cx + 1.5, cy + 4.5, cx + 8.0, cy - 7.0, 2.0, col, a)
+        },
+        .Marker => {
+            c.line(cx - 7.0, cy + 6.0, cx + 7.0, cy - 6.0, 7.0, col, a * 0.42)
+            c.line(cx - 7.0, cy + 6.0, cx + 7.0, cy - 6.0, 1.8, col, a)
+        },
+        .Text => c.text_mid_centered(cx, cy, 19.0, "T", col, a, true),
+        .Number => {
+            c.circle(cx, cy, 9.5, col, a)
+            c.text_mid_centered(cx, cy, 12.5, "1", color_ink(), 1.0, true)
+        },
+        .Censor => {
+            let alphas: [f64; 9] = [1.0, 0.45, 0.85, 0.5, 1.0, 0.4, 0.8, 0.45, 0.95]
+            let k: u64 = 0
+            while k < 9u64 {
+                let col_i = k % 3u64
+                let row_i = k / 3u64
+                c.fill_round_rect(cx - 8.5 + col_i.to_f64() * 6.0, cy - 8.5 + row_i.to_f64() * 6.0, 5.0, 5.0, 1.0, col, a * alphas[k])
+                k += 1u64
+            }
+        },
+    }
+}
+
+fn icon_undo(mut c: Canvas, cx: f64, cy: f64, col: Rgba, a: f64, enabled: bool) needs { Cr } {
+    let al = if enabled { a } else { a * 0.32 }
+    Cr.save(c.cr)
+    Cr.new_path(c.cr)
+    Cr.arc(c.cr, cx + 1.0, cy + 1.0, 7.0, -PI / 2.0, PI / 2.0)
+    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, al)
+    Cr.set_line_width(c.cr, 2.0)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.stroke(c.cr)
+    Cr.restore(c.cr)
+    c.line(cx + 1.0, cy - 6.0, cx - 7.0, cy - 6.0, 2.0, col, al)
+    c.line(cx - 7.0, cy - 6.0, cx - 2.5, cy - 10.2, 2.0, col, al)
+    c.line(cx - 7.0, cy - 6.0, cx - 2.5, cy - 1.8, 2.0, col, al)
+}
+
+fn icon_redo(mut c: Canvas, cx: f64, cy: f64, col: Rgba, a: f64, enabled: bool) needs { Cr } {
+    let al = if enabled { a } else { a * 0.32 }
+    Cr.save(c.cr)
+    Cr.new_path(c.cr)
+    Cr.arc(c.cr, cx - 1.0, cy + 1.0, 7.0, -PI * 1.5, -PI * 0.5)
+    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, al)
+    Cr.set_line_width(c.cr, 2.0)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.stroke(c.cr)
+    Cr.restore(c.cr)
+    c.line(cx - 1.0, cy - 6.0, cx + 7.0, cy - 6.0, 2.0, col, al)
+    c.line(cx + 7.0, cy - 6.0, cx + 2.5, cy - 10.2, 2.0, col, al)
+    c.line(cx + 7.0, cy - 6.0, cx + 2.5, cy - 1.8, 2.0, col, al)
+}
+
+priv fn draw_action_icon(mut c: Canvas, kind: i32, x: f64, cy: f64, col: Rgba, alpha: f64) needs { Cr } {
+    if kind == 1 {
+        // Copy: two overlapping documents.
+        c.stroke_round_rect(x + 3.2, cy - 4.4, 7.0, 8.4, 2.0, 1.3, col, alpha * 0.7)
+        c.fill_round_rect(x + 2.0, cy - 3.3, 8.2, 9.2, 2.2, col, alpha * 0.16)
+        c.stroke_round_rect(x + 2.0, cy - 3.3, 8.2, 9.2, 2.2, 1.35, col, alpha)
+    } else if kind == 2 {
+        // Save: download arrow into a tray.
+        c.line(x + 6.0, cy - 6.2, x + 6.0, cy + 1.2, 1.5, col, alpha)
+        c.line(x + 6.0, cy + 1.2, x + 3.0, cy - 1.5, 1.5, col, alpha)
+        c.line(x + 6.0, cy + 1.2, x + 9.0, cy - 1.5, 1.5, col, alpha)
+        c.line(x + 1.4, cy + 4.8, x + 10.6, cy + 4.8, 1.6, col, alpha * 0.9)
+        c.line(x + 1.4, cy + 4.8, x + 1.4, cy + 2.9, 1.6, col, alpha * 0.9)
+        c.line(x + 10.6, cy + 4.8, x + 10.6, cy + 2.9, 1.6, col, alpha * 0.9)
+    } else if kind == 3 {
+        // Pin: round-headed pushpin with stem.
+        c.ring(x + 6.0, cy - 2.3, 3.3, 1.45, col, alpha)
+        c.line(x + 6.0, cy + 1.0, x + 6.0, cy + 5.8, 1.55, col, alpha)
+        c.line(x + 3.6, cy + 5.8, x + 8.4, cy + 5.8, 1.45, col, alpha * 0.9)
+    }
+}
+
+priv fn draw_action(mut c: Canvas, it: ToolbarItem, label: str, kind: i32, hovered: bool, pressed: bool) needs { Cr } {
+    let r = 11.0
+    let cy = it.y + it.h / 2.0
+    let primary = kind == 1
+    if primary {
+        // Soft accent glow, vertical blue gradient, inner top highlight.
+        c.fill_round_rect(it.x - 1.5, it.y - 1.0, it.w + 3.0, it.h + 3.0, r + 2.0, color_blue(), 0.22)
+        let top = Rgba { r: 86, g: 159, b: 255, a: 255 }
+        let bot = Rgba { r: 23, g: 103, b: 240, a: 255 }
+        c.fill_round_vgrad(it.x, it.y, it.w, it.h, r, top, 1.0, bot, 1.0)
+        if hovered { c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_white(), 0.12) }
+        if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, r, color_black(), 0.16) }
+        c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, r - 0.75, 1.0, color_white(), 0.26)
+        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), 0.10)
+    } else {
+        // Frosted neutral pill: white-to-transparent vertical gradient + rim.
+        let top_a = if pressed { 0.06 } else if hovered { 0.18 } else { 0.12 }
+        let bot_a = if pressed { 0.03 } else if hovered { 0.12 } else { 0.06 }
+        c.fill_round_vgrad(it.x, it.y, it.w, it.h, r, color_white(), top_a, color_white(), bot_a)
+        c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, r - 0.5, 1.0, color_white(), if hovered { 0.25 } else { 0.16 })
+        c.stroke_round_rect(it.x + 1.25, it.y + 1.25, it.w - 2.5, it.h - 2.5, r - 1.25, 1.0, color_white(), if hovered { 0.09 } else { 0.05 })
+    }
+    let alpha_text = if primary { 0.99 } else if pressed { 0.84 } else { 0.95 }
+    let label_w = c.text_width(13.0, label, true)
+    let iw = 12.0
+    let gap = 6.0
+    let content = iw + gap + label_w
+    let sx = it.x + (it.w - content) / 2.0
+    draw_action_icon(mut c, kind, sx, cy, color_white(), alpha_text)
+    c.text_mid(sx + iw + gap, cy, 13.0, label, color_white(), alpha_text, true)
+}
+
+fn draw_toolbar(e: Editor, mut c: Canvas) needs { Cr } {
+    let tx = e.toolbar.x
+    let ty = e.toolbar.y
+    let tw = e.toolbar.w
+    let th = e.toolbar.h
+    let rad = 22.0
+
+    // Layered elevation shadow.
+    c.fill_round_rect(tx - 3.0, ty + 2.0, tw + 6.0, th + 6.0, rad + 4.0, color_black(), 0.10)
+    c.fill_round_rect(tx + 1.0, ty + 9.0, tw - 2.0, th, rad + 1.0, color_black(), 0.24)
+    c.fill_round_rect(tx, ty + 4.0, tw, th, rad, color_black(), 0.30)
+
+    // Frosted-glass panel: dark vertical gradient, clipped top gloss, rim light.
+    let glass_top = Rgba { r: 40, g: 43, b: 54, a: 255 }
+    let glass_bot = Rgba { r: 18, g: 19, b: 24, a: 255 }
+    c.fill_round_vgrad(tx, ty, tw, th, rad, glass_top, 0.985, glass_bot, 0.985)
+    c.save()
+    c.clip_round_rect(tx, ty, tw, th, rad)
+    c.fill_round_vgrad(tx, ty, tw, 42.0, 0.0, color_white(), 0.085, color_white(), 0.0)
+    c.restore()
+    c.stroke_round_rect(tx + 0.75, ty + 0.75, tw - 1.5, th - 1.5, rad - 0.75, 1.5, color_white(), 0.11)
+    c.line(tx + rad, ty + 1.25, tx + tw - rad, ty + 1.25, 1.0, color_white(), 0.16)
+
+    // Inset wells grouping the colour swatches and the stroke-size presets.
+    c.fill_round_rect(tx + 9.0, ty + 51.5, 232.0, 31.0, 15.5, color_black(), 0.30)
+    c.stroke_round_rect(tx + 9.5, ty + 52.0, 231.0, 30.0, 15.0, 1.0, color_white(), 0.055)
+    c.fill_round_rect(tx + 250.0, ty + 51.5, 116.0, 31.0, 15.5, color_black(), 0.30)
+    c.stroke_round_rect(tx + 250.5, ty + 52.0, 115.0, 30.0, 15.0, 1.0, color_white(), 0.055)
+
+    // Soft row separators.
+    c.line(tx + 416.5, ty + 19.0, tx + 416.5, ty + 43.0, 1.0, color_white(), 0.09)
+    c.line(tx + 511.5, ty + 19.0, tx + 511.5, ty + 43.0, 1.0, color_white(), 0.09)
+
+    let accent_top = Rgba { r: 92, g: 162, b: 255, a: 255 }
+    let accent_bot = Rgba { r: 23, g: 105, b: 240, a: 255 }
+
+    for it in e.toolbar.items {
+        let hovered = match e.hover { .Some(h) => h.same(it.id), .None => false }
+        let pressed = match e.pressed { .Some(p) => p.same(it.id), .None => false }
+        match it.id {
+            .Tool(t) => {
+                let selected = e.tool == t
+                let cx = it.x + it.w / 2.0
+                let cy = it.y + it.h / 2.0
+                if selected {
+                    c.fill_round_rect(it.x - 2.0, it.y - 1.5, it.w + 4.0, it.h + 4.0, 12.5, color_blue(), 0.24)
+                    c.fill_round_vgrad(it.x, it.y, it.w, it.h, 10.5, accent_top, 1.0, accent_bot, 1.0)
+                    if pressed { c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_black(), 0.14) }
+                    c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, 9.8, 1.0, color_white(), 0.26)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                } else if pressed {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                } else if hovered {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                }
+                let a = if selected { 0.99 } else if hovered { 0.96 } else { 0.76 }
+                draw_icon_tool(mut c, t, cx, cy, color_white(), a)
+            },
+            .Undo => {
+                let enabled = e.undo.len() > 0
+                let cx = it.x + it.w / 2.0
+                let cy = it.y + it.h / 2.0
+                if enabled && pressed {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                } else if enabled && hovered {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                }
+                icon_undo(mut c, cx, cy, color_white(), 0.86, enabled)
+            },
+            .Redo => {
+                let enabled = e.redo.len() > 0
+                let cx = it.x + it.w / 2.0
+                let cy = it.y + it.h / 2.0
+                if enabled && pressed {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.15)
+                } else if enabled && hovered {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 10.5, color_white(), 0.075)
+                    c.stroke_round_rect(it.x + 0.5, it.y + 0.5, it.w - 1.0, it.h - 1.0, 10.0, 1.0, color_white(), 0.10)
+                }
+                icon_redo(mut c, cx, cy, color_white(), 0.86, enabled)
+            },
+            .Copy => draw_action(mut c, it, "Copy", 1, hovered, pressed),
+            .Save => draw_action(mut c, it, "Save", 2, hovered, pressed),
+            .Pin => draw_action(mut c, it, "Pin", 3, hovered, pressed),
+            .Color(i) => {
+                let cx = it.x + it.w / 2.0
+                let cy = it.y + it.h / 2.0
+                let selected = e.color_idx == i
+                if selected {
+                    c.ring(cx, cy, 12.6, 1.0, color_white(), 0.16)
+                    c.ring(cx, cy, 11.0, 2.2, color_white(), 0.98)
+                } else if hovered {
+                    c.ring(cx, cy, 11.0, 1.5, color_white(), 0.42)
+                }
+                c.circle(cx + 0.4, cy + 0.9, 8.6, color_black(), 0.38)
+                c.circle(cx, cy, 8.2, palette_color(i), 1.0)
+                c.ring(cx, cy, 8.7, 1.0, color_black(), 0.30)
+                // Subtle sheen ring for a tactile chip look.
+                c.ring(cx, cy, 6.1, 1.5, color_white(), 0.10)
+            },
+            .Size(i) => {
+                let cx = it.x + it.w / 2.0
+                let cy = it.y + it.h / 2.0
+                let selected = e.size_idx == i
+                if selected {
+                    c.fill_round_rect(it.x - 1.0, it.y - 1.0, it.w + 2.0, it.h + 2.0, 13.0, color_blue(), 0.24)
+                    c.fill_round_vgrad(it.x, it.y, it.w, it.h, 11.5, accent_top, 1.0, accent_bot, 1.0)
+                    c.stroke_round_rect(it.x + 0.75, it.y + 0.75, it.w - 1.5, it.h - 1.5, 10.8, 1.0, color_white(), 0.24)
+                } else if pressed {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 11.5, color_white(), 0.15)
+                } else if hovered {
+                    c.fill_round_rect(it.x, it.y, it.w, it.h, 11.5, color_white(), 0.085)
+                }
+                c.circle(cx, cy, 3.0 + i.to_f64() * 2.0, color_white(), if selected { 1.0 } else if hovered { 0.94 } else { 0.80 })
+            },
+        }
+    }
+
+    // Contextual tip: tool name, keycap, description.
+    let tip_x = tx + 388.0
+    c.save()
+    c.clip_rect(tx + 380.0, ty + 52.0, tw - 380.0 - 10.0, 28.0)
+    let cy = ty + 67.0
+    let name_s = e.tool.name()
+    let name_w = c.text_width(12.0, name_s, true)
+    c.text_mid(tip_x, cy, 12.0, name_s, color_white(), 0.90, true)
+    let kx = tip_x + name_w + 7.0
+    let kw = 18.0
+    c.fill_round_rect(kx, cy - 9.0, kw, 18.0, 5.0, color_white(), 0.075)
+    c.stroke_round_rect(kx + 0.5, cy - 8.5, kw - 1.0, 17.0, 5.0, 1.0, color_white(), 0.14)
+    c.text_mid_centered(kx + kw / 2.0, cy, 10.5, e.tool.shortcut(), color_white(), 0.74, true)
+    let desc = tool_tip(e.tool)
+    c.text_mid(kx + kw + 8.0, cy, 12.0, desc, color_white(), 0.56, false)
+    c.restore()
+}
+
+fn help_head_e(mut c: Canvas, x: f64, y: f64, text: str) needs { Cr } {
+    c.text(x, y, 11.0, text, color_white(), 0.45, true)
+}
+
+fn help_row_e(mut c: Canvas, x: f64, y: f64, key: str, desc: str) needs { Cr } {
+    c.text(x, y, 13.0, key, color_white(), 0.94, true)
+    c.text(x + 236.0, y, 13.0, desc, color_white(), 0.66, false)
+}
+
+/// Shortcut reference card toggled with `?` or `F1` in the editor.
+fn draw_editor_help(mut c: Canvas, wf: f64, hf: f64) needs { Cr } {
+    let cw = 760.0
+    let ch = 650.0
+    let x = (wf - cw) / 2.0
+    let y = (hf - ch) / 2.0
+    c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.6)
+    c.fill_round_rect(x + 2.0, y + 8.0, cw, ch, 18.0, color_black(), 0.30)
+    c.fill_round_rect(x, y, cw, ch, 16.0, color_ink(), 0.99)
+    c.stroke_round_rect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 16.0, 1.0, color_white(), 0.14)
+    c.text(x + 28.0, y + 40.0, 19.0, "Editor shortcuts", color_white(), 0.97, true)
+    let kx = x + 32.0
+    help_head_e(mut c, kx, y + 72.0, "TOOLS & STYLE")
+    help_row_e(mut c, kx, y + 96.0, "V  +  A L R O P M T N B", "Select · Arrow · Line · Rect · Ellipse · Pencil · Marker · Text · Number · Censor")
+    help_row_e(mut c, kx, y + 119.0, "Tab  /  Shift+Tab", "Next / previous tool")
+    help_row_e(mut c, kx, y + 142.0, "1 – 8  /  [  ]", "Colour  /  smaller or larger stroke or text")
+    help_row_e(mut c, kx, y + 165.0, "Shift + drag", "Square / circle · 45° line snap")
+    help_head_e(mut c, kx, y + 198.0, "SELECT TOOL (V)")
+    help_row_e(mut c, kx, y + 222.0, "Click annotation", "Select by its shape · drag moves · handles resize · Del deletes")
+    help_row_e(mut c, kx, y + 245.0, "Drag empty area", "Move the capture area (annotations follow their pixels)")
+    help_row_e(mut c, kx, y + 268.0, "Drag blue handles", "Resize the capture area (recrops from the frozen screen)")
+    help_row_e(mut c, kx, y + 291.0, "Arrows", "Move selection, or capture area when nothing is selected")
+    help_row_e(mut c, kx, y + 314.0, "Alt + Arrows", "Resize capture area edge when nothing selected (Shift: 10 px)")
+    help_head_e(mut c, kx, y + 347.0, "EDIT")
+    help_row_e(mut c, kx, y + 371.0, "Ctrl+Z  /  Ctrl+Shift+Z", "Undo / redo (annotations and capture-area changes)")
+    help_row_e(mut c, kx, y + 394.0, "Ctrl+Y", "Redo")
+    help_row_e(mut c, kx, y + 417.0, "Right-click", "Drop draft, or cancel when idle")
+    help_row_e(mut c, kx, y + 440.0, "Enter  /  Esc  (typing)", "Commit / discard text")
+    help_row_e(mut c, kx, y + 463.0, "Backspace  (typing)", "Delete last character")
+    help_head_e(mut c, kx, y + 496.0, "ACTIONS")
+    help_row_e(mut c, kx, y + 520.0, "Enter  /  Ctrl+C  /  C", "Copy to clipboard and close")
+    help_row_e(mut c, kx, y + 543.0, "Ctrl+S  /  S", "Save PNG and close")
+    help_row_e(mut c, kx, y + 566.0, "Ctrl+P", "Pin on screen and close")
+    help_row_e(mut c, kx, y + 589.0, "Esc  /  ?  F1", "Deselect or cancel  ·  toggle this help")
+}
+
+fn edit_handle_list() -> [Handle; 8] {
+    [.TL, .T, .TR, .R, .BR, .B, .BL, .L]
+}
+
+fn highlight_polyline(mut c: Canvas, pts: Vec<Point>, ox: f64, oy: f64) needs { Cr } {
+    let n = pts.len()
+    if n == 0 { return }
+    if n == 1 {
+        c.ring(pts[0].x + ox, pts[0].y + oy, 5.0, 1.6, color_blue(), 0.9)
+        return
+    }
+    Cr.new_path(c.cr)
+    Cr.move_to(c.cr, pts[0].x + ox, pts[0].y + oy)
+    for i in 1..n {
+        Cr.line_to(c.cr, pts[i].x + ox, pts[i].y + oy)
+    }
+    Cr.set_source_rgba(c.cr, 59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 0.82)
+    Cr.set_line_width(c.cr, 1.8)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.set_line_join(c.cr, JOIN_ROUND)
+    Cr.stroke(c.cr)
+}
+
+/// Selection chrome tied to the annotation's own shape: an accent highlight
+/// that follows the real outline/curve/stroke, handles placed on the shape,
+/// and a small type label. No generic bounding box for curved or line shapes.
+priv fn draw_shape_selection(mut c: Canvas, a: Annotation, ox: f64, oy: f64, hovered: Handle, active: Handle, dragging: bool, label: str) needs { Cr } {
+    let hot = if dragging { active } else { hovered }
+    match a.tool {
+        .Rect => {
+            let x = f64_min(a.x1, a.x2) + ox
+            let y = f64_min(a.y1, a.y2) + oy
+            c.stroke_round_rect(x, y, (a.x2 - a.x1).abs(), (a.y2 - a.y1).abs(), 2.5, 1.8, color_blue(), 0.95)
+        },
+        .Ellipse => {
+            let cx = (a.x1 + a.x2) / 2.0 + ox
+            let cy = (a.y1 + a.y2) / 2.0 + oy
+            c.ellipse_stroke(cx, cy, (a.x2 - a.x1).abs() / 2.0, (a.y2 - a.y1).abs() / 2.0, 1.8, color_blue(), 0.95)
+        },
+        .Line | .Arrow => {
+            c.line(a.x1 + ox, a.y1 + oy, a.x2 + ox, a.y2 + oy, 1.8, color_blue(), 0.72)
+        },
+        .Pencil | .Marker => highlight_polyline(mut c, a.points, ox, oy),
+        .Text | .Censor => {
+            let b = annotation_box(a)
+            c.stroke_round_rect(b.x + ox, b.y + oy, b.w, b.h, 4.0, 1.5, color_blue(), 0.95)
+        },
+        .Number => {
+            c.ring(a.x1 + ox, a.y1 + oy, a.width + 2.0, 2.0, color_blue(), 0.95)
+        },
+        .Select => {},
+    }
+    for h in annotation_handles(a) {
+        let hx = h.x + ox
+        let hy = h.y + oy
+        let is_hot = h.kind == hot
+        if h.kind is .P1 || h.kind is .P2 {
+            c.circle(hx, hy, 6.0, if is_hot { color_blue() } else { color_white() }, 1.0)
+            c.ring(hx, hy, 5.4, 1.8, if is_hot { color_white() } else { color_blue() }, 0.98)
+        } else {
+            let half = 4.0
+            let fx = hx - half
+            let fy = hy - half
+            if is_hot {
+                c.fill_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, color_blue(), 1.0)
+                c.stroke_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, 1.6, color_white(), 0.95)
+            } else {
+                c.fill_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, color_white(), 1.0)
+                c.stroke_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, 1.6, color_blue(), 0.95)
+            }
+        }
+    }
+    if label.len() > 0 {
+        let bb = annotation_box(a)
+        let top = bb.y + oy
+        let tw = c.text_width(11.0, label, true)
+        let pw = tw + 16.0
+        let lx = f64_max(8.0, bb.x + ox)
+        let ly = if top - 26.0 >= 8.0 { top - 26.0 } else { top + 8.0 }
+        c.fill_round_rect(lx, ly, pw, 22.0, 7.0, color_ink(), 0.94)
+        c.stroke_round_rect(lx + 0.5, ly + 0.5, pw - 1.0, 21.0, 7.0, 1.0, color_white(), 0.12)
+        c.text_mid_centered(lx + pw / 2.0, ly + 11.0, 11.0, label, color_white(), 0.9, true)
+    }
+}
+
+/// Blue handles on the capture-area border plus a "Capture area" pill shown
+/// when no annotation is selected.
+priv fn draw_region_handles(mut c: Canvas, area: Rect, hovered: Handle, active: Handle, resizing: bool, labelled: bool) needs { Cr } {
+    let hot = if resizing { active } else { hovered }
+    let half = 4.0
+    for h in edit_handle_list() {
+        let (hx, hy) = handle_point(area, h)
+        let fx = hx.to_f64() - half
+        let fy = hy.to_f64() - half
+        if h == hot {
+            c.fill_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, color_white(), 1.0)
+            c.stroke_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, 1.6, color_blue(), 0.98)
+        } else {
+            c.fill_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, color_blue(), 0.95)
+            c.stroke_round_rect(fx, fy, half * 2.0, half * 2.0, 2.5, 1.4, color_white(), 0.9)
+        }
+    }
+    if labelled {
+        let tw = c.text_width(11.0, "Capture area", true)
+        let pw = tw + 16.0
+        let lx = f64_max(8.0, area.x.to_f64() + 12.0)
+        let ly = if area.y.to_f64() - 26.0 >= 8.0 { area.y.to_f64() - 26.0 } else { area.y.to_f64() + 24.0 }
+        c.fill_round_rect(lx, ly, pw, 22.0, 7.0, color_blue(), 0.95)
+        c.text_mid_centered(lx + pw / 2.0, ly + 11.0, 11.0, "Capture area", color_white(), 0.98, true)
+    }
+}
+
+fn render_editor(e: Editor, mut c: Canvas) needs { Cr } {
+    let wf = c.w.to_f64()
+    let hf = c.h.to_f64()
+    let rx = e.area.x.to_f64()
+    let ry = e.area.y.to_f64()
+    let rw = e.area.w.to_f64()
+    let rh = e.area.h.to_f64()
+
+    // Dimmed frozen desktop, bright selected region.
+    c.draw_bitmap(e.shot, 0.0, 0.0, 1.0)
+    c.fill_rect(0.0, 0.0, wf, hf, color_black(), 0.68)
+    c.draw_bitmap(e.base, rx, ry, 1.0)
+
+    // Annotations in region-local coordinates, clipped to the region.
+    c.save()
+    c.translate(rx, ry)
+    c.clip_rect(0.0, 0.0, rw, rh)
+    for a in e.annotations {
+        draw_annotation(mut c, a, e.base)
+    }
+    if e.has_draft {
+        draw_annotation(mut c, e.draft, e.base)
+    }
+    if e.text_active {
+        let size = text_size(e.size_idx)
+        let col = palette_color(e.color_idx)
+        c.text_shadow(e.text_x, e.text_y + size, size, e.text_buf, col, 1.0, true)
+        let tw = c.text_width(size, e.text_buf, true)
+        c.fill_rect(e.text_x + tw + 2.0, e.text_y + 2.0, 2.0, size * 1.0, col, 0.92)
+    }
+    c.restore()
+
+    // Select tool: capture-area handles, plus the annotation frame when one is selected.
+    if e.tool is .Select {
+        let has_sel = match e.sel_idx {
+            .Some(i) if i < e.annotations.len() => true,
+            _ => false,
+        }
+        draw_region_handles(mut c, e.area, e.hover_area_handle, e.edit_handle, e.edit_drag is .ResizeArea, !has_sel)
+        if has_sel {
+            match e.sel_idx {
+                .Some(i) if i < e.annotations.len() => {
+                    let dragging = e.edit_drag is .Resize || e.edit_drag is .Endpoint || e.edit_drag is .Radius
+                    draw_shape_selection(mut c, e.annotations[i], rx, ry, e.hover_edit_handle, e.edit_handle, dragging, e.annotations[i].tool.name())
+                },
+                _ => {}
+            }
+        }
+    }
+
+    // Region border.
+    c.stroke_rect(rx - 1.0, ry - 1.0, rw + 2.0, rh + 2.0, 1.0, color_black(), 0.45)
+    c.stroke_rect(rx + 0.5, ry + 0.5, rw - 1.0, rh - 1.0, 1.0, color_white(), 0.52)
+
+    draw_toolbar(e, mut c)
+
+    if e.toast is .Some(msg) {
+        let tw = c.text_width(13.0, msg, false)
+        let pw = tw + 34.0
+        let tx = (wf - pw) / 2.0
+        let ty = hf - 58.0
+        c.fill_round_rect(tx, ty, pw, 36.0, 12.0, color_accent(), 0.97)
+        c.text_mid_centered(tx + pw / 2.0, ty + 18.0, 13.0, msg, color_white(), 1.0, true)
+    }
+
+    if e.show_help {
+        draw_editor_help(mut c, wf, hf)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event loop
+// ---------------------------------------------------------------------------
+
+/// Runs the annotation editor until the user copies, saves, pins or cancels.
+pub fn run_editor(screen: Screen, move shot: Bitmap, selected: Rect, move cfg: OutputConfig) -> EditorResult needs { X11, Cr, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let area = selected.intersect(Rect.new(0, 0, screen.w.to_i64(), screen.h.to_i64()))
+    if area.is_empty() { return EditorResult.Cancelled }
+    let base = shot.crop(area)
+    let w = screen.w.to_u32()
+    let h = screen.h.to_u32()
+    let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
+    let tbounds = toolbar_bounds(mons, area, screen.w, screen.h)
+    let toolbar = build_toolbar(area, tbounds)
+    let mask = KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK | EXPOSURE_MASK | LEAVE_WINDOW_MASK
+    let .Some(ws) = AppWindow.open(screen.d, screen.root, 0, 0, w, h, mask, XC_CROSSHAIR) else { return EditorResult.Cancelled }
+    let _ = X11.grab_pointer(screen.d, ws.win, 0, GRAB_POINTER_MASK, 1, 1, 0, 0, 0)
+    let _ = X11.grab_keyboard(screen.d, ws.win, 0, 1, 1, 0)
+    let _ = X11.flush(screen.d)
+
+    let e = Editor {
+        shot,
+        base,
+        area,
+        screen_w: screen.w,
+        screen_h: screen.h,
+        monitors: mons,
+        annotations: [],
+        undo: [],
+        redo: [],
+        has_draft: false,
+        draft: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
+        tool: .Arrow,
+        color_idx: 0,
+        size_idx: 1,
+        text_active: false,
+        text_buf: "",
+        text_x: 0.0,
+        text_y: 0.0,
+        mouse_x: area.x + area.w / 2,
+        mouse_y: area.y + area.h / 2,
+        hover: .None,
+        pressed: .None,
+        toolbar,
+        toast: .None,
+        toast_until: 0,
+        cursor_shape: XC_CROSSHAIR,
+        show_help: false,
+        sel_idx: .None,
+        edit_drag: EditDrag.None,
+        edit_origin: Annotation.make(.Arrow, palette_color(0), stroke_size(1)),
+        edit_box: FBox.new(0.0, 0.0, 0.0, 0.0),
+        edit_handle: Handle.None,
+        edit_press_x: 0.0,
+        edit_press_y: 0.0,
+        edit_off_x: 0.0,
+        edit_off_y: 0.0,
+        edit_changed: false,
+        hover_edit_handle: Handle.None,
+        hover_edit_inside: false,
+        area_origin: area,
+        hover_area_handle: Handle.None,
+        hover_area_inside: false,
+        config: cfg,
+    }
+
+    let ev = XEvent { w: [0u64; 24] }
+    let result: Option<EditorResult> = .None
+    let done = false
+    let dirty = true
+
+    while !done {
+        while X11.pending(screen.d) > 0 {
+            let _ = X11.next_event(screen.d, mut ev)
+            let typ = ev_type(ev)
+            if typ == EVENT_KEY_PRESS {
+                let key = lookup_key(ev)
+                let state = ev_state(ev)
+                let ctrl = (state & CONTROL_MASK) != 0u32
+                let shift = (state & SHIFT_MASK) != 0u32
+                let alt = (state & MOD1_MASK) != 0u32
+                if e.show_help {
+                    // Any key closes the shortcut card without firing its action.
+                    e.show_help = false
+                    dirty = true
+                } else if ctrl {
+                    let fired: Option<EditorResult> = .None
+                    match key.keysym {
+                        0x63u64 | 0x43u64 => fired = do_copy(mut e),         // c / C
+                        0x73u64 | 0x53u64 => fired = do_save(mut e),         // s / S
+                        0x70u64 | 0x50u64 => fired = do_pin(mut e),          // p / P
+                        0x7au64 | 0x5au64 => { if shift { redo(mut e) } else { undo(mut e) } }, // z / Z
+                        0x79u64 | 0x59u64 => redo(mut e),                    // y / Y
+                        _ => {}
+                    }
+                    match fired {
+                        .Some(r) => { result = .Some(r); done = true },
+                        .None => {}
+                    }
+                    dirty = true
+                } else if e.text_active {
+                    if key.keysym == KEY_ESCAPE {
+                        e.text_active = false
+                        e.text_buf = ""
+                    } else if key.keysym == KEY_RETURN {
+                        commit_text(mut e)
+                    } else if key.keysym == KEY_BACKSPACE {
+                        e.text_buf = pop_char(e.text_buf)
+                    } else if key.nbytes > 0 && printable(key.text) {
+                        e.text_buf.push(key.text)
+                    }
+                    dirty = true
+                } else {
+                    let k = key.keysym
+                    if k == KEY_ESCAPE {
+                        if e.tool is .Select && e.sel_idx is .Some(_) {
+                            clear_edit_selection(mut e)
+                            dirty = true
+                        } else {
+                            result = .Some(EditorResult.Cancelled)
+                            done = true
+                        }
+                    } else if k == KEY_RETURN {
+                        let fired = do_copy(mut e)
+                        match fired {
+                            .Some(r) => { result = .Some(r); done = true },
+                            .None => {}
+                        }
+                        dirty = true
+                    } else if k == KEY_DELETE || k == KEY_BACKSPACE {
+                        if e.tool is .Select && e.sel_idx is .Some(_) {
+                            delete_selected(mut e)
+                            dirty = true
+                        }
+                    } else if (k == KEY_LEFT || k == KEY_RIGHT || k == KEY_UP || k == KEY_DOWN) && e.tool is .Select {
+                        let step: i64 = if shift { 10 } else { 1 }
+                        let ix: i64 = if k == KEY_RIGHT { step } else if k == KEY_LEFT { -step } else { 0 }
+                        let iy: i64 = if k == KEY_DOWN { step } else if k == KEY_UP { -step } else { 0 }
+                        if e.sel_idx is .Some(_) {
+                            nudge_selected(mut e, ix.to_f64(), iy.to_f64())
+                        } else {
+                            let full = full_screen_box(e)
+                            let na = if alt {
+                                resize_edges(e.area, ix, iy, full)
+                            } else {
+                                move_selection(e.area, ix, iy, full)
+                            }
+                            if na.x != e.area.x || na.y != e.area.y || na.w != e.area.w || na.h != e.area.h {
+                                push_undo(mut e)
+                                apply_area(mut e, na)
+                            }
+                            update_select_hover(mut e, e.mouse_x, e.mouse_y)
+                        }
+                        dirty = true
+                    } else if k == 0x3fu64 || k == KEY_F1 {
+                        e.show_help = true
+                        dirty = true
+                    } else if k == KEY_TAB {
+                        cycle_tool(mut e, shift)
+                        dirty = true
+                    } else if k == 0x63u64 { // c: copy
+                        let fired = do_copy(mut e)
+                        match fired {
+                            .Some(r) => { result = .Some(r); done = true },
+                            .None => {}
+                        }
+                        dirty = true
+                    } else if k == 0x73u64 { // s: save
+                        let fired = do_save(mut e)
+                        match fired {
+                            .Some(r) => { result = .Some(r); done = true },
+                            .None => {}
+                        }
+                        dirty = true
+                    } else if k == 0x5bu64 { // [
+                        if e.size_idx > 0 { e.size_idx -= 1 }
+                        if !e.has_draft { restyle_selected_size(mut e, e.size_idx) }
+                        dirty = true
+                    } else if k == 0x5du64 { // ]
+                        if e.size_idx < 2 { e.size_idx += 1 }
+                        if !e.has_draft { restyle_selected_size(mut e, e.size_idx) }
+                        dirty = true
+                    } else if k >= 0x31u64 && k <= 0x38u64 { // 1..8
+                        e.color_idx = k - 0x31u64
+                        if e.has_draft {
+                            e.draft.color = palette_color(e.color_idx)
+                        } else {
+                            restyle_selected_color(mut e, palette_color(e.color_idx))
+                        }
+                        dirty = true
+                    } else if k >= 0x61u64 && k <= 0x7au64 {
+                        let ch = k.to_u8()
+                        let tools = all_tools()
+                        for t in tools {
+                            if t.key_char() == ch {
+                                set_tool(mut e, t)
+                                dirty = true
+                            }
+                        }
+                    }
+                }
+            } else if typ == EVENT_BUTTON_PRESS {
+                let btn = ev_button(ev)
+                let x = ev_x_root(ev)
+                let y = ev_y_root(ev)
+                e.mouse_x = x
+                e.mouse_y = y
+                if e.show_help {
+                    e.show_help = false
+                    dirty = true
+                } else if btn == BUTTON_LEFT {
+                    match item_at(e, x, y) {
+                        .Some(id) => { e.pressed = .Some(id); dirty = true },
+                        .None => {
+                            if !in_panel(e, x, y) {
+                                press_canvas(mut e, x, y)
+                                dirty = true
+                            }
+                        },
+                    }
+                } else if btn == BUTTON_RIGHT {
+                    if e.has_draft {
+                        e.has_draft = false
+                        dirty = true
+                    } else if e.text_active {
+                        e.text_active = false
+                        e.text_buf = ""
+                        dirty = true
+                    } else {
+                        result = .Some(EditorResult.Cancelled)
+                        done = true
+                    }
+                }
+            } else if typ == EVENT_BUTTON_RELEASE {
+                let btn = ev_button(ev)
+                let x = ev_x_root(ev)
+                let y = ev_y_root(ev)
+                e.mouse_x = x
+                e.mouse_y = y
+                if btn == BUTTON_LEFT {
+                    match e.pressed {
+                        .Some(pid) => {
+                            e.pressed = .None
+                            let still = match item_at(e, x, y) { .Some(now) => now.same(pid), .None => false }
+                            if still {
+                                match trigger(mut e, pid) {
+                                    .Some(r) => { result = .Some(r); done = true },
+                                    .None => {}
+                                }
+                            }
+                            dirty = true
+                        },
+                        .None => {
+                            if e.has_draft {
+                                let shift = (ev_state(ev) & SHIFT_MASK) != 0u32
+                                release_canvas(mut e, x, y, shift)
+                                dirty = true
+                            } else if e.tool is .Select && e.edit_drag != .None {
+                                release_select(mut e, x, y)
+                                dirty = true
+                            }
+                        },
+                    }
+                }
+            } else if typ == EVENT_MOTION_NOTIFY {
+                let x = ev_x_root(ev)
+                let y = ev_y_root(ev)
+                e.mouse_x = x
+                e.mouse_y = y
+                let new_hover = item_at(e, x, y)
+                match e.hover {
+                    .Some(old) => match new_hover { .Some(nh) => { if !old.same(nh) { e.hover = new_hover; dirty = true } }, .None => { e.hover = .None; dirty = true } },
+                    .None => match new_hover { .Some(_) => { e.hover = new_hover; dirty = true }, .None => {} },
+                }
+                if e.tool is .Select {
+                    if e.edit_drag != .None {
+                        motion_select(mut e, x, y)
+                        dirty = true
+                    } else {
+                        let old_h = e.hover_edit_handle
+                        let old_in = e.hover_edit_inside
+                        let old_ah = e.hover_area_handle
+                        let old_ai = e.hover_area_inside
+                        update_select_hover(mut e, x, y)
+                        if !(old_h == e.hover_edit_handle) || old_in != e.hover_edit_inside
+                            || !(old_ah == e.hover_area_handle) || old_ai != e.hover_area_inside {
+                            dirty = true
+                        }
+                    }
+                } else if e.has_draft {
+                    let shift = (ev_state(ev) & SHIFT_MASK) != 0u32
+                    motion_canvas(mut e, x, y, shift)
+                    dirty = true
+                }
+            } else if typ == EVENT_LEAVE_NOTIFY {
+                if e.hover is .Some(_) {
+                    e.hover = .None
+                    dirty = true
+                }
+                if e.tool is .Select && (e.hover_edit_handle != .None || e.hover_edit_inside || e.hover_area_handle != .None || e.hover_area_inside) {
+                    e.hover_edit_handle = Handle.None
+                    e.hover_edit_inside = false
+                    e.hover_area_handle = Handle.None
+                    e.hover_area_inside = false
+                    dirty = true
+                }
+            } else if typ == EVENT_EXPOSE {
+                dirty = true
+            }
+        }
+
+        if done { break }
+
+        // Expire toast.
+        if e.toast is .Some(_) && std.time.wall_ns() >= e.toast_until {
+            e.toast = .None
+            dirty = true
+        }
+
+        // Update the pointer shape when it should change.
+        let want = desired_cursor(e)
+        if want != e.cursor_shape {
+            e.cursor_shape = want
+            let _ = set_cursor(screen.d, ws.win, want)
+        }
+
+        if dirty {
+            render_editor(e, mut ws.canvas)
+            ws.present()
+            dirty = false
+        }
+        std.time.sleep(std.time.millis(4))
+    }
+
+    let _ = X11.ungrab_pointer(screen.d, 0)
+    let _ = X11.ungrab_keyboard(screen.d, 0)
+    let _ = X11.flush(screen.d)
+    ws.close()
+    match result {
+        .Some(r) => r,
+        .None => EditorResult.Cancelled,
+    }
+}

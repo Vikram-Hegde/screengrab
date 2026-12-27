@@ -1,0 +1,208 @@
+/// In-app notification card shown briefly after a capture is saved or copied.
+/// It is a small override-redirect window near the capture (no input grabs),
+/// so it never steals focus or blocks the next shortcut.
+namespace screengrab
+
+pub const TOAST_W: u32 = 430
+pub const TOAST_H: u32 = 76
+/// How long the card stays visible (milliseconds).
+pub const TOAST_MS: u64 = 1700
+
+/// Shortens `s` to at most `max_chars` bytes, keeping the start and end with an
+/// ellipsis in the middle. Respects UTF-8 boundaries.
+pub fn elide_middle(s: str, max_chars: u64) -> str {
+    let bs: [u8] = s
+    if bs.len() <= max_chars { return s.clone() }
+    if max_chars < 5u64 { return s[0..s.floor_char_boundary(max_chars)].clone() }
+    let keep_start = (max_chars - 1u64) / 2u64
+    let keep_end = max_chars - 1u64 - keep_start
+    let cut_start = s.floor_char_boundary(keep_start)
+    let cut_end = bs.len() - keep_end
+    while cut_end < bs.len() && !s.is_char_boundary(cut_end) {
+        cut_end += 1u64
+    }
+    "${s[0..cut_start]}…${s[cut_end..bs.len()]}"
+}
+
+fn paint_toast(mut c: Canvas, ok: bool, title: str, detail: str) needs { Cr } {
+    let wf = c.w.to_f64()
+    let hf = c.h.to_f64()
+    c.clear(color_ink(), 1.0)
+    c.stroke_round_rect(0.75, 0.75, wf - 1.5, hf - 1.5, 14.0, 1.5, color_white(), 0.16)
+    // Leading status badge.
+    let cx = 34.0
+    let cy = hf / 2.0
+    if ok {
+        c.circle(cx, cy, 14.0, Rgba { r: 48, g: 209, b: 88, a: 255 }, 1.0)
+        c.line(cx - 5.5, cy + 0.5, cx - 1.5, cy + 4.5, 2.6, color_white(), 1.0)
+        c.line(cx - 1.5, cy + 4.5, cx + 6.0, cy - 4.5, 2.6, color_white(), 1.0)
+    } else {
+        c.circle(cx, cy, 14.0, color_accent(), 1.0)
+        c.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 2.6, color_white(), 1.0)
+        c.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 2.6, color_white(), 1.0)
+    }
+    c.text(60.0, 33.0, 14.5, title, color_white(), 0.97, true)
+    c.text(60.0, 53.5, 12.0, detail, color_white(), 0.64, false)
+}
+
+/// Shows the notification card for [[TOAST_MS]] milliseconds near `anchor`
+/// (usually the captured area), or bottom-centre of the screen when `None`.
+/// Clicking the card dismisses it early.
+pub fn show_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, detail: str) needs { X11, Cr, std.sys.Clock } {
+    let d = screen.d
+    let tw = TOAST_W.to_i64()
+    let th = TOAST_H.to_i64()
+    let sw = screen.w.to_i64()
+    let sh = screen.h.to_i64()
+    let (px, py) = match anchor {
+        .Some(a) => {
+            let cx = a.x + a.w / 2
+            let x = i64_min(i64_max(cx - tw / 2, 12), i64_max(sw - tw - 12, 12))
+            let y = a.bottom() + 14
+            if y + th > sh - 12 {
+                y = a.y - 14 - th
+            }
+            if y < 12 {
+                y = i64_min(i64_max(a.bottom() - th - 16, 12), i64_max(sh - th - 12, 12))
+            }
+            (x, y)
+        },
+        .None => ((sw - tw) / 2, i64_max(sh - th - 48, 12)),
+    }
+    let mask = EXPOSURE_MASK | BUTTON_PRESS_MASK
+    let .Some(ws) = AppWindow.open(d, screen.root, px.to_i32(), py.to_i32(), TOAST_W, TOAST_H, mask, XC_LEFT_PTR) else { return }
+    let _ = X11.raise_window(d, ws.win)
+    let _ = X11.flush(d)
+    // Elide the detail so it fits the fixed card width with a safe margin.
+    let max_chars: u64 = 58
+    let short_detail = elide_middle(detail, max_chars)
+    while max_chars > 10u64 && ws.canvas.text_width(12.0, short_detail, false) > 348.0 {
+        max_chars -= 2u64
+        short_detail = elide_middle(detail, max_chars)
+    }
+    paint_toast(mut ws.canvas, ok, title, short_detail)
+    ws.present()
+    let started = std.time.wall_ns()
+    let deadline = started + (TOAST_MS.to_i64() * 1_000_000i64)
+    let ev = XEvent {}
+    let open = true
+    let dirty = false
+    while open && std.time.wall_ns() < deadline {
+        while X11.pending(d) > 0 {
+            let _ = X11.next_event(d, mut ev)
+            let typ = ev_type(ev)
+            if typ == EVENT_BUTTON_PRESS || typ == EVENT_KEY_PRESS {
+                open = false
+            } else if typ == EVENT_EXPOSE {
+                dirty = true
+            }
+        }
+        if !open { break }
+        if dirty {
+            paint_toast(mut ws.canvas, ok, title, short_detail)
+            ws.present()
+            dirty = false
+        }
+        std.time.sleep(std.time.millis(8))
+    }
+    let _ = X11.flush(d)
+    ws.close()
+}
+
+/// Quotes `s` as a GVariant text string literal ('...'), escaping backslash,
+/// single quote and control characters so gdbus receives it intact.
+pub fn gvariant_quote(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '\'' {
+            out.push_byte('\\')
+            out.push_byte('\'')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "''",
+    }
+}
+
+fn run_quiet(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Sends a freedesktop.org desktop notification through the session bus.
+/// Prefers `gdbus` (always present with GLib/GNOME) and falls back to
+/// `notify-send` when available. Returns false when neither tool succeeds.
+pub fn notify_native(ok: bool, title: str, body: str) -> bool needs { std.sys.Process } {
+    let _ = ok
+    // 1. gdbus call org.freedesktop.Notifications.Notify
+    let g = std.sys.command("gdbus")
+    std.sys.arg(mut g, "call")
+    std.sys.arg(mut g, "--session")
+    std.sys.arg(mut g, "--dest")
+    std.sys.arg(mut g, "org.freedesktop.Notifications")
+    std.sys.arg(mut g, "--object-path")
+    std.sys.arg(mut g, "/org/freedesktop/Notifications")
+    std.sys.arg(mut g, "--method")
+    std.sys.arg(mut g, "org.freedesktop.Notifications.Notify")
+    std.sys.arg(mut g, gvariant_quote("ScreenGrab"))
+    std.sys.arg(mut g, "0")
+    std.sys.arg(mut g, gvariant_quote("screengrab"))
+    std.sys.arg(mut g, gvariant_quote(title))
+    std.sys.arg(mut g, gvariant_quote(body))
+    std.sys.arg(mut g, "[]")
+    std.sys.arg(mut g, "{}")
+    std.sys.arg(mut g, "4000")
+    std.sys.timeout(mut g, 2_000_000_000u64)
+    if run_quiet(g) {
+        return true
+    }
+    // 2. notify-send fallback
+    let n = std.sys.command("notify-send")
+    std.sys.arg(mut n, "-a")
+    std.sys.arg(mut n, "ScreenGrab")
+    std.sys.arg(mut n, "-i")
+    std.sys.arg(mut n, "screengrab")
+    std.sys.arg(mut n, "-t")
+    std.sys.arg(mut n, "4000")
+    std.sys.arg(mut n, title)
+    std.sys.arg(mut n, body)
+    std.sys.timeout(mut n, 2_000_000_000u64)
+    run_quiet(n)
+}
+
+/// Native desktop notification first; if no notification service/helper is
+/// available, falls back to the small in-app confirmation card.
+pub fn notify_or_toast(screen: Screen, anchor: Option<Rect>, ok: bool, title: str, detail: str) needs { std.sys.Process, X11, Cr, std.sys.Clock } {
+    if notify_native(ok, title, detail) {
+        return
+    }
+    show_toast(screen, anchor, ok, title, detail)
+}

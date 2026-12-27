@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ScreenGrab
+GenericName=Screenshot Tool
+Comment=Capture, annotate, copy, save, pin and record your screen
+Exec=screengrab area
+Icon=screengrab
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;capture;annotate;record;pin;macshot;
+StartupNotify=false

@@ -1,0 +1,279 @@
+/// Command-line parsing and help text.
+namespace screengrab
+
+@derive(Copy, Eq)
+pub enum Command {
+    Area
+    Full
+    Window
+    Last
+    Record
+    Pin
+    History
+    Help
+    Version
+}
+
+pub struct Options {
+    pub cmd: Command
+    pub delay: u64 = 0
+    pub save: str = ""
+    pub no_edit: bool = false
+    pub copy: bool = false
+    pub pin: bool = false
+    pub stdout_png: bool = false
+    pub no_notify: bool = false
+    pub area: Option<Rect> = .None
+    pub fps: u64 = 30
+    pub duration: u64 = 0
+    pub gif: bool = false
+    pub history_n: u64 = 10
+    pub file: str = ""
+    pub error: str = ""
+}
+
+pub fn version_text() -> str {
+    "screengrab 0.1.0"
+}
+
+pub fn usage_text() -> str {
+"""
+ScreenGrab — native screenshot & annotation tool for Linux (X11)
+
+USAGE
+  screengrab [area] [options]     Select a region or click a window, then annotate
+  screengrab window [options]     Start in window-pick mode
+  screengrab full [options]       Capture the whole screen at once
+  screengrab last [options]       Recapture the last selected region
+  screengrab record [options]     Record a selected region (ffmpeg x11grab)
+  screengrab pin [FILE]           Pin an image on screen (defaults to the latest save)
+  screengrab history [N]          Show the last N saved captures (default 10)
+  screengrab help | version
+
+CAPTURE OPTIONS
+  -d, --delay SECONDS            Countdown before the screen is frozen
+  -s, --save PATH                Save to PATH (the editor's Save button uses it too)
+  -c, --copy                     With --no-edit: copy to the clipboard
+  -p, --pin                      With --no-edit: pin the capture on screen
+      --no-edit                  Skip the editor and save/copy/pin immediately
+      --stdout                   With --no-edit: write PNG bytes to stdout (implies --no-edit);
+                                 status and errors go to stderr so pipelines stay clean
+      --region X,Y,W,H           Skip selection and use this rectangle
+      --no-notify                Do not show a desktop notification after save/copy/record
+      --gif                      record: animated GIF instead of MP4 (needs --duration)
+      --fps N                    record: frame rate, 1-60 (default 30)
+      --duration N               record: seconds to record (default: until Ctrl+C)
+
+SELECTION OVERLAY
+  Drag                         Select an area — releasing opens the editor at once
+  Click a window               Capture that window right away (Enter uses hovered window)
+  Tab                          Toggle area / window mode
+  F                            Capture the whole screen immediately
+  ?  or  F1                    Selection shortcut help card
+  Esc / right-click            Cancel
+  The capture area can be moved and resized afterwards in the editor's Select tool (V).
+
+EDITOR SHORTCUTS
+  Enter / Ctrl+C / C             Copy to clipboard and close
+  Ctrl+S / S                     Save PNG and close
+  Ctrl+P                         Pin on screen and close
+  Esc                            Deselect annotation, else cancel editor
+  ?  /  F1                      Shortcut help card
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y Undo / Redo (annotations and capture-area changes)
+  A Arrow  L Line  R Rect  O Ellipse  P Pencil  M Marker  T Text  N Number  B Censor
+  V Select                       Click an annotation's drawn shape to select it; drag to move; handles resize
+                                 Del / Backspace deletes it; 1-8 / [ ] restyle it
+                                 Drag empty space inside the area → move the capture area
+                                 Drag blue border handles → resize the capture area
+                                 Arrows: move selection, or area when nothing is selected (Shift: 10 px)
+                                 Alt+Arrows: resize area edge when nothing is selected (Shift: 10 px)
+  Tab / Shift+Tab                Next / previous tool
+  [ / ]  stroke or text size     1-8  colour
+  Shift while dragging           Square / circle / 45 degree line snap
+  Right-click                    Drop draft (or cancel when idle)
+  Typing: Enter commits · Esc discards · Backspace deletes a character
+
+OUTPUT
+  Saved PNGs go to $$SCREENGRAB_DIR, else $$XDG_PICTURES_DIR/Screenshots,
+  else ~/Pictures/Screenshots. Recordings go to $$SCREENGRAB_VIDEO_DIR, else
+  ~/Videos/Screenshots. Recent saves are listed by `screengrab history`.
+  Saving, copying or recording sends a native desktop notification (freedesktop
+  notification service via gdbus, or notify-send); if no notification service
+  is available a small in-app card is shown instead. --no-notify or --stdout
+  skips notifications.
+"""
+}
+
+fn parse_u64_arg(v: str) -> Option<u64> {
+    if v.len() == 0 { return .None }
+    try { .Some(std.num.parse_u64(v)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn parse_region(v: str) -> Option<Rect> {
+    let parts = v.split(",")
+    if parts.len() != 4 { return .None }
+    let .Some(x) = parse_i64_arg(parts[0]) else { return .None }
+    let .Some(y) = parse_i64_arg(parts[1]) else { return .None }
+    let .Some(w) = parse_i64_arg(parts[2]) else { return .None }
+    let .Some(h) = parse_i64_arg(parts[3]) else { return .None }
+    if w <= 0 || h <= 0 { return .None }
+    .Some(Rect.new(x, y, w, h))
+}
+
+fn parse_i64_arg(v: str) -> Option<i64> {
+    if v.len() == 0 { return .None }
+    try { .Some(std.num.parse_i64(v)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn command_of(name: str) -> Option<Command> {
+    match name {
+        "area" | "region" | "a" => .Some(Command.Area),
+        "full" | "screen" | "f" => .Some(Command.Full),
+        "window" | "win" | "w" => .Some(Command.Window),
+        "last" | "repeat" => .Some(Command.Last),
+        "record" | "rec" => .Some(Command.Record),
+        "pin" => .Some(Command.Pin),
+        "history" | "hist" => .Some(Command.History),
+        "help" | "--help" | "-h" => .Some(Command.Help),
+        "version" | "--version" | "-V" => .Some(Command.Version),
+        _ => .None,
+    }
+}
+
+/// Parses `screengrab` arguments (without the program name). Unknown flags and
+/// bad values set `error` and the caller prints usage.
+pub fn parse_args(args: Vec<str>) -> Options {
+    let opts = Options { cmd: .Area }
+    let command_set = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            // Treat all remaining tokens as command/file names.
+        } else if a == "-h" || a == "--help" {
+            opts.cmd = .Help
+            return opts
+        } else if a == "-V" || a == "--version" {
+            opts.cmd = .Version
+            return opts
+        } else if a == "--no-edit" {
+            opts.no_edit = true
+        } else if a == "--stdout" {
+            opts.stdout_png = true
+            opts.no_edit = true
+        } else if a == "--no-notify" {
+            opts.no_notify = true
+        } else if a == "-c" || a == "--copy" {
+            opts.copy = true
+        } else if a == "-p" || a == "--pin" {
+            opts.pin = true
+        } else if a == "--gif" {
+            opts.gif = true
+        } else if a == "-d" || a == "--delay" {
+            i += 1u64
+            if i >= args.len() {
+                opts.error = "option $a needs a value"
+                return opts
+            }
+            match parse_u64_arg(args[i]) {
+                .Some(n) => opts.delay = n,
+                .None => { opts.error = "invalid delay: ${args[i]}"; return opts },
+            }
+        } else if a == "-s" || a == "--save" {
+            i += 1u64
+            if i >= args.len() {
+                opts.error = "option $a needs a path"
+                return opts
+            }
+            opts.save = args[i].clone()
+        } else if a == "--region" {
+            i += 1u64
+            if i >= args.len() {
+                opts.error = "option --region needs X,Y,W,H"
+                return opts
+            }
+            match parse_region(args[i]) {
+                .Some(r) => opts.area = .Some(r),
+                .None => { opts.error = "invalid region (expected X,Y,W,H): ${args[i]}"; return opts },
+            }
+        } else if a == "--fps" {
+            i += 1u64
+            if i >= args.len() {
+                opts.error = "option --fps needs a value"
+                return opts
+            }
+            match parse_u64_arg(args[i]) {
+                .Some(n) if n >= 1 && n <= 60 => opts.fps = n,
+                _ => { opts.error = "invalid fps: ${args[i]} (1-60)"; return opts },
+            }
+        } else if a == "--duration" {
+            i += 1u64
+            if i >= args.len() {
+                opts.error = "option --duration needs seconds"
+                return opts
+            }
+            match parse_u64_arg(args[i]) {
+                .Some(n) => opts.duration = n,
+                .None => { opts.error = "invalid duration: ${args[i]}"; return opts },
+            }
+        } else if a.starts_with("--delay=") {
+            let v = a["--delay=".len()..]
+            match parse_u64_arg(v) {
+                .Some(n) => opts.delay = n,
+                .None => { opts.error = "invalid delay: $v"; return opts },
+            }
+        } else if a.starts_with("--save=") {
+            opts.save = a["--save=".len()..].clone()
+        } else if a.starts_with("--region=") {
+            let v = a["--region=".len()..]
+            match parse_region(v) {
+                .Some(r) => opts.area = .Some(r),
+                .None => { opts.error = "invalid region (expected X,Y,W,H): $v"; return opts },
+            }
+        } else if a.starts_with("--fps=") {
+            let v = a["--fps=".len()..]
+            match parse_u64_arg(v) {
+                .Some(n) if n >= 1 && n <= 60 => opts.fps = n,
+                _ => { opts.error = "invalid fps: $v (1-60)"; return opts },
+            }
+        } else if a.starts_with("--duration=") {
+            let v = a["--duration=".len()..]
+            match parse_u64_arg(v) {
+                .Some(n) => opts.duration = n,
+                .None => { opts.error = "invalid duration: $v"; return opts },
+            }
+        } else if a.starts_with("-") && a.len() > 1 {
+            opts.error = "unknown option: $a"
+            return opts
+        } else if !command_set {
+            match command_of(a) {
+                .Some(c) => {
+                    opts.cmd = c
+                    command_set = true
+                },
+                .None => {
+                    opts.error = "unknown command: $a"
+                    return opts
+                },
+            }
+        } else if opts.cmd is .History {
+            match parse_u64_arg(a) {
+                .Some(n) => opts.history_n = if n < 1u64 { 1u64 } else { n },
+                .None => { opts.error = "invalid history count: $a"; return opts },
+            }
+        } else if opts.cmd is .Pin && opts.file.len() == 0 {
+            opts.file = a.clone()
+        } else {
+            opts.error = "unexpected argument: $a"
+            return opts
+        }
+        i += 1u64
+    }
+    opts
+}

@@ -1,0 +1,558 @@
+/// Annotation selection and editing geometry: floating bounding boxes, hit
+/// testing (topmost first), moving with screen clamping, handle resizing for
+/// every annotation kind, restyling and deletion helpers. All coordinates are
+/// region-local (the captured image's top-left is 0,0).
+namespace screengrab
+
+/// Floating-point rectangle used for annotation bounds and handles.
+@derive(Copy, Eq, Show)
+pub struct FBox {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub fn FBox.new(x: f64, y: f64, w: f64, h: f64) -> FBox {
+    FBox { x, y, w, h }
+}
+
+pub fn FBox.right(b: FBox) -> f64 { b.x + b.w }
+pub fn FBox.bottom(b: FBox) -> f64 { b.y + b.h }
+
+pub fn FBox.contains(b: FBox, x: f64, y: f64) -> bool {
+    x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h
+}
+
+pub fn FBox.inflate(b: FBox, d: f64) -> FBox {
+    FBox { x: b.x - d, y: b.y - d, w: b.w + d * 2.0, h: b.h + d * 2.0 }
+}
+
+/// Minimum annotation bounding-box side when resizing.
+pub const MIN_BOX: f64 = 8.0;
+
+/// Approximate rendered width of text in Cairo's Sans Bold font; used only for
+/// hit-testing and selection boxes (the pixels themselves are drawn by Cairo).
+pub fn approx_text_width(text: str, size: f64) -> f64 {
+    let bs: [u8] = text
+    let units: f64 = 0.0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b & 0xc0u8) != 0x80u8 {
+            // Narrow characters take less room than average capitals.
+            units += if b == ' ' || b == '.' || b == ',' || b == ':' || b == ';' || b == 'i' || b == 'l' || b == '!' || b == '|' { 0.34 } else { 0.6 }
+        }
+    }
+    if units <= 0.0 { return size * 0.5 }
+    units * size
+}
+
+/// Bounding box of an annotation in region-local coordinates, padded for its
+/// stroke so selecting a thin line is comfortable.
+pub fn annotation_box(a: Annotation) -> FBox {
+    match a.tool {
+        .Arrow | .Line => {
+            let pad = a.width * 0.5 + 2.0
+            let x = f64_min(a.x1, a.x2) - pad
+            let y = f64_min(a.y1, a.y2) - pad
+            FBox.new(x, y, (a.x2 - a.x1).abs() + pad * 2.0, (a.y2 - a.y1).abs() + pad * 2.0)
+        },
+        .Rect | .Ellipse => {
+            let pad = a.width * 0.5 + 1.0
+            let x = f64_min(a.x1, a.x2) - pad
+            let y = f64_min(a.y1, a.y2) - pad
+            FBox.new(x, y, (a.x2 - a.x1).abs() + pad * 2.0, (a.y2 - a.y1).abs() + pad * 2.0)
+        },
+        .Censor => {
+            let x = f64_min(a.x1, a.x2)
+            let y = f64_min(a.y1, a.y2)
+            FBox.new(x, y, (a.x2 - a.x1).abs(), (a.y2 - a.y1).abs())
+        },
+        .Pencil | .Marker => {
+            let min_x = a.x1
+            let max_x = a.x1
+            let min_y = a.y1
+            let max_y = a.y1
+            if a.points.len() > 0 {
+                min_x = a.points[0].x
+                max_x = a.points[0].x
+                min_y = a.points[0].y
+                max_y = a.points[0].y
+                for p in a.points {
+                    min_x = f64_min(min_x, p.x)
+                    max_x = f64_max(max_x, p.x)
+                    min_y = f64_min(min_y, p.y)
+                    max_y = f64_max(max_y, p.y)
+                }
+            }
+            let pad = if a.tool is .Marker { a.width * 2.0 + 1.0 } else { a.width * 0.5 + 2.0 }
+            FBox.new(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2.0, (max_y - min_y) + pad * 2.0)
+        },
+        .Text => {
+            FBox.new(a.x1 - 2.0, a.y1 - 2.0, approx_text_width(a.text, a.width) + 4.0, a.width + 4.0)
+        },
+        .Number => {
+            let pad = a.width + 3.0
+            FBox.new(a.x1 - pad, a.y1 - pad, pad * 2.0, pad * 2.0)
+        },
+        .Select => FBox.new(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+/// Squared-free Euclidean distance from a point to a segment.
+pub fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let len2 = vx * vx + vy * vy
+    if len2 < 0.000001 {
+        return (px - ax).hypot(py - ay)
+    }
+    let t = clampf64(((px - ax) * vx + (py - ay) * vy) / len2, 0.0, 1.0)
+    let cx = ax + t * vx
+    let cy = ay + t * vy
+    (px - cx).hypot(py - cy)
+}
+
+fn cross2(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn point_in_triangle(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    let d1 = cross2(ax, ay, bx, by, px, py)
+    let d2 = cross2(bx, by, cx, cy, px, py)
+    let d3 = cross2(cx, cy, ax, ay, px, py)
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0
+    !(has_neg && has_pos)
+}
+
+fn arrow_head_hit(a: Annotation, x: f64, y: f64, slop: f64) -> bool {
+    let dx = a.x2 - a.x1
+    let dy = a.y2 - a.y1
+    let len = dx.hypot(dy)
+    if len < 0.5 {
+        return (x - a.x1).hypot(y - a.y1) <= a.width + slop
+    }
+    let head0 = f64_max(a.width * 4.2, 15.0)
+    let head = if head0 > len * 0.85 { len * 0.85 } else { head0 }
+    let ux = dx / len
+    let uy = dy / len
+    let hw = head * 0.52
+    let bx = a.x2 - ux * head
+    let by = a.y2 - uy * head
+    let w1x = bx - uy * hw
+    let w1y = by + ux * hw
+    let w2x = bx + uy * hw
+    let w2y = by - ux * hw
+    point_in_triangle(x, y, a.x2, a.y2, w1x, w1y, w2x, w2y)
+        || dist_point_segment(x, y, a.x2, a.y2, w1x, w1y) <= slop
+        || dist_point_segment(x, y, a.x2, a.y2, w2x, w2y) <= slop
+        || dist_point_segment(x, y, w1x, w1y, w2x, w2y) <= slop
+}
+
+fn polyline_hit(a: Annotation, x: f64, y: f64, tol: f64) -> bool {
+    let n = a.points.len()
+    if n == 0 { return false }
+    if n == 1 {
+        return (x - a.points[0].x).hypot(y - a.points[0].y) <= tol
+    }
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let p = a.points[i]
+        let q = a.points[i + 1u64]
+        if dist_point_segment(x, y, p.x, p.y, q.x, q.y) <= tol {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Shape-aware hit test: the point must touch the drawn geometry (outline for
+/// unfilled shapes, stroke band for lines/freehand, filled area for text,
+/// numbers and censor blocks), not merely the annotation's bounding box.
+pub fn annotation_hit(a: Annotation, x: f64, y: f64, slop: f64) -> bool {
+    match a.tool {
+        .Select => false,
+        .Rect => {
+            let left = f64_min(a.x1, a.x2)
+            let right = f64_max(a.x1, a.x2)
+            let top = f64_min(a.y1, a.y2)
+            let bottom = f64_max(a.y1, a.y2)
+            let tol = a.width * 0.5 + slop
+            dist_point_segment(x, y, left, top, right, top) <= tol
+                || dist_point_segment(x, y, right, top, right, bottom) <= tol
+                || dist_point_segment(x, y, right, bottom, left, bottom) <= tol
+                || dist_point_segment(x, y, left, bottom, left, top) <= tol
+        },
+        .Ellipse => {
+            let cx = (a.x1 + a.x2) / 2.0
+            let cy = (a.y1 + a.y2) / 2.0
+            let rx = (a.x2 - a.x1).abs() / 2.0
+            let ry = (a.y2 - a.y1).abs() / 2.0
+            let tol = a.width * 0.5 + slop
+            if rx < 0.5 || ry < 0.5 {
+                return (x - cx).hypot(y - cy) <= tol
+            }
+            let dx = (x - cx) / rx
+            let dy = (y - cy) / ry
+            let d = (dx * dx + dy * dy).sqrt()
+            (d - 1.0).abs() * ((rx + ry) / 2.0) <= tol
+        },
+        .Line => dist_point_segment(x, y, a.x1, a.y1, a.x2, a.y2) <= a.width * 0.5 + slop,
+        .Arrow => {
+            dist_point_segment(x, y, a.x1, a.y1, a.x2, a.y2) <= a.width * 0.5 + slop
+                || arrow_head_hit(a, x, y, slop)
+        },
+        .Pencil => polyline_hit(a, x, y, a.width * 0.5 + slop),
+        .Marker => polyline_hit(a, x, y, a.width * 2.0 + slop),
+        .Text => annotation_box(a).inflate(slop).contains(x, y),
+        .Number => (x - a.x1).hypot(y - a.y1) <= a.width + slop,
+        .Censor => {
+            let left = f64_min(a.x1, a.x2)
+            let right = f64_max(a.x1, a.x2)
+            let top = f64_min(a.y1, a.y2)
+            let bottom = f64_max(a.y1, a.y2)
+            x >= left && x <= right && y >= top && y <= bottom
+        },
+    }
+}
+
+/// Topmost annotation whose shape is hit at (x, y), or None. Later annotations
+/// are on top; the Select tool pseudo-entry is skipped.
+pub fn pick_annotation(xs: Vec<Annotation>, x: f64, y: f64, slop: f64) -> Option<u64> {
+    let n = xs.len().to_i64()
+    let i: i64 = n - 1
+    while i >= 0 {
+        let idx = i.to_u64()
+        let a = xs[idx]
+        if !(a.tool is .Select) && annotation_hit(a, x, y, slop) {
+            return .Some(idx)
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// One handle positioned on an annotation's shape.
+@derive(Copy)
+pub struct ShapeHandle {
+    pub kind: Handle
+    pub x: f64
+    pub y: f64
+}
+
+/// Handles tied to each shape: bounding-corner handles for rectangular/filled
+/// kinds, points on the curve for ellipses, the two endpoints for lines/arrows,
+/// extreme points of freehand strokes and diagonal points on number circles.
+pub fn annotation_handles(a: Annotation) -> Vec<ShapeHandle> {
+    let out: Vec<ShapeHandle> = []
+    let ks: [Handle; 8] = [.TL, .T, .TR, .R, .BR, .B, .BL, .L]
+    match a.tool {
+        .Rect | .Censor | .Text => {
+            let b = annotation_box(a)
+            for k in ks {
+                let (hx, hy) = handle_point_f(b, k)
+                out.push(ShapeHandle { kind: k, x: hx, y: hy })
+            }
+        },
+        .Ellipse => {
+            let cx = (a.x1 + a.x2) / 2.0
+            let cy = (a.y1 + a.y2) / 2.0
+            let rx = (a.x2 - a.x1).abs() / 2.0
+            let ry = (a.y2 - a.y1).abs() / 2.0
+            let d = 0.7071067811865476
+            let dirs: [f64; 8] = [-d, 0.0, d, 1.0, d, 0.0, -d, -1.0]
+            let dirs2: [f64; 8] = [-d, -1.0, -d, 0.0, d, 1.0, d, 0.0]
+            for i in 0..8u64 {
+                out.push(ShapeHandle { kind: ks[i], x: cx + rx * dirs[i], y: cy + ry * dirs2[i] })
+            }
+        },
+        .Line | .Arrow => {
+            out.push(ShapeHandle { kind: .P1, x: a.x1, y: a.y1 })
+            out.push(ShapeHandle { kind: .P2, x: a.x2, y: a.y2 })
+        },
+        .Pencil | .Marker => {
+            if a.points.len() == 0 { return out }
+            let p_minx = a.points[0]
+            let p_maxx = a.points[0]
+            let p_miny = a.points[0]
+            let p_maxy = a.points[0]
+            for p in a.points {
+                if p.x < p_minx.x { p_minx = p }
+                if p.x > p_maxx.x { p_maxx = p }
+                if p.y < p_miny.y { p_miny = p }
+                if p.y > p_maxy.y { p_maxy = p }
+            }
+            out.push(ShapeHandle { kind: .L, x: p_minx.x, y: p_minx.y })
+            out.push(ShapeHandle { kind: .R, x: p_maxx.x, y: p_maxx.y })
+            out.push(ShapeHandle { kind: .T, x: p_miny.x, y: p_miny.y })
+            out.push(ShapeHandle { kind: .B, x: p_maxy.x, y: p_maxy.y })
+        },
+        .Number => {
+            let r = a.width * 0.7071067811865476
+            out.push(ShapeHandle { kind: .TL, x: a.x1 - r, y: a.y1 - r })
+            out.push(ShapeHandle { kind: .TR, x: a.x1 + r, y: a.y1 - r })
+            out.push(ShapeHandle { kind: .BR, x: a.x1 + r, y: a.y1 + r })
+            out.push(ShapeHandle { kind: .BL, x: a.x1 - r, y: a.y1 + r })
+        },
+        .Select => {},
+    }
+    out
+}
+
+/// Nearest handle of `a` within `slop` of (x, y), or Handle.None.
+pub fn hit_annotation_handle(a: Annotation, x: f64, y: f64, slop: f64) -> Handle {
+    let best: Handle = Handle.None
+    let best_d: f64 = slop
+    for h in annotation_handles(a) {
+        let d = (x - h.x).hypot(y - h.y)
+        if d <= slop && (best == .None || d < best_d) {
+            best = h.kind
+            best_d = d
+        }
+    }
+    best
+}
+
+/// Drags one endpoint of a Line/Arrow (Handle.P1 or Handle.P2) to (x, y).
+pub fn moved_endpoint(a: Annotation, which: Handle, x: f64, y: f64, bounds: FBox) -> Annotation {
+    let b = a.duplicate()
+    let cx = clampf64(x, bounds.x, bounds.x + bounds.w)
+    let cy = clampf64(y, bounds.y, bounds.y + bounds.h)
+    if which is .P1 {
+        b.x1 = cx
+        b.y1 = cy
+    } else if which is .P2 {
+        b.x2 = cx
+        b.y2 = cy
+    }
+    b
+}
+
+/// Resizes a Number marker's circle radius from the distance to its centre.
+pub fn resized_number(a: Annotation, x: f64, y: f64, bounds: FBox) -> Annotation {
+    let _ = bounds
+    let b = a.duplicate()
+    b.width = clampf64((x - a.x1).hypot(y - a.y1), 5.0, 140.0)
+    b
+}
+
+/// Centre of a handle on floating bounding box `b`.
+pub fn handle_point_f(b: FBox, h: Handle) -> (f64, f64) {
+    let mx = b.x + b.w / 2.0
+    let my = b.y + b.h / 2.0
+    match h {
+        .TL => (b.x, b.y),
+        .T => (mx, b.y),
+        .TR => (b.right(), b.y),
+        .R => (b.right(), my),
+        .BR => (b.right(), b.bottom()),
+        .B => (mx, b.bottom()),
+        .BL => (b.x, b.bottom()),
+        .L => (b.x, my),
+        .P1 | .P2 | .None => (mx, my),
+    }
+}
+
+
+fn clampf64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Resizes a floating box by dragging `h` to (px, py), keeping the opposite
+/// side fixed, staying inside `bounds` and enforcing [[MIN_BOX]].
+pub fn resize_box_f(origin: FBox, h: Handle, px: f64, py: f64, bounds: FBox) -> FBox {
+    let min = MIN_BOX
+    let x = clampf64(px, bounds.x, bounds.x + bounds.w)
+    let y = clampf64(py, bounds.y, bounds.y + bounds.h)
+    let left = origin.x
+    let right = origin.x + origin.w
+    let top = origin.y
+    let bottom = origin.y + origin.h
+    match h {
+        .TL => {
+            let nx = f64_min(x, right - min)
+            let ny = f64_min(y, bottom - min)
+            FBox.new(f64_max(nx, bounds.x), f64_max(ny, bounds.y), right - f64_max(nx, bounds.x), bottom - f64_max(ny, bounds.y))
+        },
+        .T => {
+            let ny = f64_max(f64_min(y, bottom - min), bounds.y)
+            FBox.new(left, ny, origin.w, bottom - ny)
+        },
+        .TR => {
+            let nx = f64_min(f64_max(x, left + min), bounds.x + bounds.w)
+            let ny = f64_max(f64_min(y, bottom - min), bounds.y)
+            FBox.new(left, ny, nx - left, bottom - ny)
+        },
+        .R => {
+            let nx = f64_min(f64_max(x, left + min), bounds.x + bounds.w)
+            FBox.new(left, top, nx - left, origin.h)
+        },
+        .BR => {
+            let nx = f64_min(f64_max(x, left + min), bounds.x + bounds.w)
+            let ny = f64_min(f64_max(y, top + min), bounds.y + bounds.h)
+            FBox.new(left, top, nx - left, ny - top)
+        },
+        .B => {
+            let ny = f64_min(f64_max(y, top + min), bounds.y + bounds.h)
+            FBox.new(left, top, origin.w, ny - top)
+        },
+        .BL => {
+            let nx = f64_max(f64_min(x, right - min), bounds.x)
+            let ny = f64_min(f64_max(y, top + min), bounds.y + bounds.h)
+            FBox.new(nx, top, right - nx, ny - top)
+        },
+        .L => {
+            let nx = f64_max(f64_min(x, right - min), bounds.x)
+            FBox.new(nx, top, right - nx, origin.h)
+        },
+        .P1 | .P2 | .None => origin,
+    }
+}
+
+/// Clamps a move delta so `b` stays fully inside `bounds`.
+pub fn clamp_move(b: FBox, dx: f64, dy: f64, bounds: FBox) -> (f64, f64) {
+    let lo_x = bounds.x - b.x
+    let hi_x = bounds.x + bounds.w - (b.x + b.w)
+    let lo_y = bounds.y - b.y
+    let hi_y = bounds.y + bounds.h - (b.y + b.h)
+    let cx = if lo_x > hi_x { lo_x } else { clampf64(dx, lo_x, hi_x) }
+    let cy = if lo_y > hi_y { lo_y } else { clampf64(dy, lo_y, hi_y) }
+    (cx, cy)
+}
+
+fn map_x(x: f64, old: FBox, new: FBox) -> f64 {
+    if old.w.abs() < 0.001 { new.x + new.w / 2.0 } else { new.x + (x - old.x) / old.w * new.w }
+}
+
+fn map_y(y: f64, old: FBox, new: FBox) -> f64 {
+    if old.h.abs() < 0.001 { new.y + new.h / 2.0 } else { new.y + (y - old.y) / old.h * new.h }
+}
+
+/// Returns a moved copy of `a`. Works for every annotation kind.
+pub fn moved_annotation(a: Annotation, dx: f64, dy: f64) -> Annotation {
+    let b = a.duplicate()
+    b.x1 += dx
+    b.y1 += dy
+    b.x2 += dx
+    b.y2 += dy
+    for p in mut b.points {
+        p.x += dx
+        p.y += dy
+    }
+    b
+}
+
+fn handle_scale(h: Handle, sx: f64, sy: f64) -> f64 {
+    match h {
+        .L | .R => sx,
+        .T | .B => sy,
+        .P1 | .P2 => 1.0,
+        _ => (sx + sy) / 2.0,
+    }
+}
+
+fn stroke_padding(a: Annotation) -> f64 {
+    match a.tool {
+        .Rect | .Ellipse => a.width * 0.5 + 1.0,
+        .Line | .Arrow => a.width * 0.5 + 2.0,
+        .Censor => 0.0,
+        _ => 0.0,
+    }
+}
+
+fn deflate(b: FBox, pad: f64) -> FBox {
+    FBox.new(b.x + pad, b.y + pad, f64_max(b.w - pad * 2.0, 0.5), f64_max(b.h - pad * 2.0, 0.5))
+}
+
+/// Returns a copy of `a` fitted from `old` bounds into `new` bounds. Shapes,
+/// lines and arrows keep their stroke width and map their raw geometry inside
+/// the padded box so the resulting bounding box matches `new` exactly; text
+/// scales its font size; numbered markers scale their circle radius and
+/// re-centre; freehand strokes map their points.
+pub fn resized_annotation(a: Annotation, old: FBox, new: FBox, h: Handle) -> Annotation {
+    let b = a.duplicate()
+    let sx = if old.w.abs() < 0.001 { 1.0 } else { new.w / old.w }
+    let sy = if old.h.abs() < 0.001 { 1.0 } else { new.h / old.h }
+    match a.tool {
+        .Text => {
+            let ratio = handle_scale(h, sx, sy)
+            b.width = clampf64(a.width * ratio, 8.0, 180.0)
+            b.x1 = new.x + 2.0
+            b.y1 = new.y + 2.0
+        },
+        .Number => {
+            let ratio = handle_scale(h, sx, sy)
+            b.width = clampf64(a.width * ratio, 5.0, 140.0)
+            b.x1 = new.x + new.w / 2.0
+            b.y1 = new.y + new.h / 2.0
+        },
+        .Pencil | .Marker => {
+            for p in mut b.points {
+                p.x = map_x(p.x, old, new)
+                p.y = map_y(p.y, old, new)
+            }
+            b.x1 = map_x(a.x1, old, new)
+            b.y1 = map_y(a.y1, old, new)
+            b.x2 = map_x(a.x2, old, new)
+            b.y2 = map_y(a.y2, old, new)
+        },
+        .Select => {},
+        _ => {
+            let pad = stroke_padding(a)
+            let raw_old = deflate(old, pad)
+            let raw_new = deflate(new, pad)
+            b.x1 = map_x(a.x1, raw_old, raw_new)
+            b.y1 = map_y(a.y1, raw_old, raw_new)
+            b.x2 = map_x(a.x2, raw_old, raw_new)
+            b.y2 = map_y(a.y2, raw_old, raw_new)
+        },
+    }
+    b
+}
+
+/// Returns a copy of `a` with a new colour.
+pub fn recolored_annotation(a: Annotation, c: Rgba) -> Annotation {
+    let b = a.duplicate()
+    b.color = c
+    b
+}
+
+/// Returns a copy of `a` with the stroke/font/marker size for preset `idx`.
+pub fn resized_annotation_preset(a: Annotation, idx: u64) -> Annotation {
+    let b = a.duplicate()
+    match a.tool {
+        .Text => b.width = text_size(idx),
+        .Number => b.width = number_radius(idx),
+        .Select => {},
+        _ => b.width = stroke_size(idx),
+    }
+    b
+}
+
+/// Returns a new vector without element `idx`.
+pub fn without_annotation(xs: Vec<Annotation>, idx: u64) -> Vec<Annotation> {
+    let out: Vec<Annotation> = Vec.with_capacity(if xs.len() > 0 { xs.len() - 1u64 } else { 0 })
+    for i in 0..xs.len() {
+        if i != idx {
+            out.push(xs[i].duplicate())
+        }
+    }
+    out
+}
+
+/// Returns copies of every annotation shifted by (dx, dy). Used when the
+/// capture area is moved or resized so annotations stay anchored to the pixels
+/// they were drawn over.
+pub fn shifted_annotations(xs: Vec<Annotation>, dx: f64, dy: f64) -> Vec<Annotation> {
+    let out: Vec<Annotation> = Vec.with_capacity(xs.len())
+    for a in xs {
+        if a.tool is .Select {
+            out.push(a.duplicate())
+        } else {
+            out.push(moved_annotation(a, dx, dy))
+        }
+    }
+    out
+}

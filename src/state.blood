@@ -1,0 +1,221 @@
+/// Paths, save/history bookkeeping, last-region state and clipboard support.
+namespace screengrab
+
+/// Where a capture should be saved when the user presses Save.
+pub struct OutputConfig {
+    /// Explicit path from `--save PATH`, or empty to use the default folder.
+    pub save_path: str
+    /// Default save folder.
+    pub save_dir: str
+    /// Suggested file name (created per capture).
+    pub file_name: str
+}
+
+pub fn state_path_join(a: str, b: str) -> str {
+    if a.ends_with("/") {
+        "$a$b"
+    } else {
+        "$a/$b"
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? state_path_join(home_dir(), ".local/state")
+    state_path_join(base, "screengrab")
+}
+
+pub fn default_save_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SCREENGRAB_DIR") {
+        .Some(p) => p,
+        .None => state_path_join(std.sys.Env.var("XDG_PICTURES_DIR") ?? state_path_join(home_dir(), "Pictures"), "Screenshots"),
+    }
+}
+
+/// Formats a civil datetime like `2026-12-27 12:34:05`.
+fn civil_stamp(dt: std.time.DateTime) -> str {
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+}
+
+pub fn default_video_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("SCREENGRAB_VIDEO_DIR") ?? state_path_join(home_dir(), "Videos/Screenshots")
+}
+
+/// Builds the default recording name `Recording_YYYY-MM-DD_HH-MM-SS.mp4|gif`.
+pub fn recording_file_name(gif: bool) -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let ext = if gif { "gif" } else { "mp4" }
+    std.time.format_civil(dt, "Recording_%Y-%m-%d_%H-%M-%S.$ext")
+}
+
+/// Builds the default file name `Screenshot_YYYY-MM-DD_HH-MM-SS.png`.
+pub fn default_file_name() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    std.time.format_civil(dt, "Screenshot_%Y-%m-%d_%H-%M-%S.png")
+}
+
+pub fn parent_dir(path: str) -> str {
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            idx = i.to_i64()
+        }
+        i += 1
+    }
+    if idx <= 0 { return "" }
+    path[0..idx.to_u64()]
+}
+
+fn file_stem(path: str) -> (str, str) {
+    let slash: i64 = -1
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' { slash = i.to_i64(); dot = -1 }
+        if b == '.' { dot = i.to_i64() }
+        i += 1u64
+    }
+    if dot > slash + 1 && dot < path.len().to_i64() - 1 {
+        (path[0..dot.to_u64()].clone(), path[dot.to_u64()..path.len()].clone())
+    } else {
+        (path.clone(), "")
+    }
+}
+
+/// Returns `path`, or `path-2.png`, `path-3.png`, ... if it already exists.
+pub fn unique_path(path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) {
+        return path.clone()
+    }
+    let (stem, ext) = file_stem(path)
+    let n: u64 = 2
+    while n < 1000 {
+        let cand = "${stem}-${n}${ext}"
+        if !(std.sys.Fs.exists(cand) ?? true) {
+            return cand
+        }
+        n += 1
+    }
+    "${stem}-${n}${ext}"
+}
+
+fn record_history(path: str, w: u64, h: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = state_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let file = state_path_join(dir, "history.tsv")
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let line = "${civil_stamp(dt)}\t${w} × ${h}\t${path}\n"
+    let prev = std.sys.Fs.read_text(file) ?? ""
+    std.sys.Fs.write(file, std.bytes.of_str("$prev$line"))?
+    std.sys.Fs.write(state_path_join(dir, "last-capture"), std.bytes.of_str(path))?
+}
+
+/// Path of the most recently saved capture, if any.
+pub fn last_saved() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let file = state_path_join(state_dir(), "last-capture")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let p = text.trim()
+    if p.len() == 0 || !(std.sys.Fs.exists(p) ?? false) { return .None }
+    .Some(p.clone())
+}
+
+/// Saves PNG bytes to `path` (creating parent folders, overwriting an existing
+/// file, and recording history) and returns `path`. Callers that want the
+/// non-clobbering default name call [[unique_path]] first.
+pub fn save_png(path: str, png: Vec<u8>, w: u64, h: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = parent_dir(path)
+    if dir.len() > 0 {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(path, png)?
+    let recorded = try { record_history(path, w, h)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = recorded
+    path.clone()
+}
+
+fn parse_i64_opt(v: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(v)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Last N history lines in chronological order (oldest first).
+pub fn history_lines(limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = state_dir()
+    let file = state_path_join(dir, "history.tsv")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let all = text.lines()
+    let out: Vec<str> = []
+    if all.len() == 0 { return out }
+    let start = if all.len() > limit { all.len() - limit } else { 0 }
+    for i in start..all.len() {
+        let line = all[i].trim()
+        if line.len() > 0 {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Remembers the last area selection for `screengrab last`.
+pub fn save_last_region(r: Rect) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let dir = state_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(state_path_join(dir, "last-region"), std.bytes.of_str("${r.x} ${r.y} ${r.w} ${r.h}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_last_region() -> Option<Rect> needs { std.sys.Fs, std.sys.Env } {
+    let file = state_path_join(state_dir(), "last-region")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let parts = text.trim().split(" ")
+    if parts.len() != 4 { return .None }
+    let .Some(x) = parse_i64_opt(parts[0]) else { return .None }
+    let .Some(y) = parse_i64_opt(parts[1]) else { return .None }
+    let .Some(w) = parse_i64_opt(parts[2]) else { return .None }
+    let .Some(h) = parse_i64_opt(parts[3]) else { return .None }
+    if w <= 0 || h <= 0 { return .None }
+    .Some(Rect.new(x, y, w, h))
+}
+
+/// Copies PNG bytes to the X11 CLIPBOARD selection through `xclip`.
+pub fn copy_png(png: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = state_path_join(dir, "screengrab-clip-${std.time.wall_ns()}.png")
+    let wrote = try { std.sys.Fs.write(path, png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let cmd = std.sys.command("xclip")
+    std.sys.arg(mut cmd, "-selection")
+    std.sys.arg(mut cmd, "clipboard")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "image/png")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    let ok = try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if ok {
+        let _ = std.sys.Fs.remove(path) ?? {}
+    }
+    ok
+}

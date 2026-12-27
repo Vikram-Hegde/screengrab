@@ -1,0 +1,64 @@
+/// A top-level X11 window backed by an in-memory `Canvas` that is pushed to the
+/// server with XPutImage. Override-redirect windows mean ScreenGrab does not
+/// depend on a window manager.
+namespace screengrab
+
+pub struct AppWindow {
+    pub d: Display
+    pub win: u64
+    pub gc: Gc
+    pub img: XImageHandle
+    pub canvas: Canvas
+    pub w: u32
+    pub h: u32
+}
+
+/// Creates an override-redirect window and a 32-bit XImage that shares the
+/// canvas pixel buffer.
+pub fn AppWindow.open(
+    d: Display,
+    root: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    event_mask: i64,
+    cursor_shape: u32,
+) -> Option<AppWindow> needs { X11, Cr } {
+    let canvas = Canvas.new(w, h)
+    let scr = X11.default_screen(d)
+    let vis = X11.default_visual(d, scr)
+    let depth = X11.default_depth(d, scr).to_u32()
+    let n = canvas.buf.len()
+    let stride = (w * 4u32).to_i32()
+    let .Some(img) = X11.create_image(d, vis, depth, ZPIXMAP, 0, mut canvas.buf.slice_mut(0, n), w, h, 32, stride) else {
+        canvas.release()
+        return .None
+    }
+    let win = open_window(d, root, x, y, w, h, event_mask, cursor_shape)
+    let gcvals: Vec<u64> = Vec.filled(32u64, 0u64)
+    let gc = X11.create_gc(d, win, 0, gcvals.slice(0, 32))
+    .Some(AppWindow { d, win, gc, img, canvas, w, h })
+}
+
+/// Flushes Cairo and copies the canvas to the window.
+pub fn AppWindow.present(a: AppWindow) needs { X11, Cr } {
+    a.canvas.flush()
+    let _ = X11.put_image(a.d, a.win, a.gc, a.img, 0, 0, 0, 0, a.w, a.h)
+    let _ = X11.flush(a.d)
+}
+
+pub fn AppWindow.reposition(a: AppWindow, x: i32, y: i32) needs { X11 } {
+    let _ = X11.move_window(a.d, a.win, x, y)
+    let _ = X11.flush(a.d)
+}
+
+/// Destroys the X window and Cairo handles. The XImage wrapper is
+/// intentionally not passed to XDestroyImage because its `data` pointer is
+/// owned by Blood's canvas buffer (which XDestroyImage would `free`).
+pub fn AppWindow.close(move a: AppWindow) needs { X11, Cr } {
+    let _ = X11.free_gc(a.d, a.gc)
+    let _ = X11.destroy_window(a.d, a.win)
+    let _ = X11.flush(a.d)
+    a.canvas.release()
+}

@@ -1,0 +1,143 @@
+/// Screen capture and window picking over X11.
+namespace screengrab
+
+/// Geometry of the X11 root window for one display connection.
+@derive(Copy)
+pub struct Screen {
+    pub d: Display
+    pub root: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Opens the display named by `$DISPLAY` and resolves the root window size.
+pub fn open_screen() -> Option<Screen> needs { X11 } {
+    let .Some(d) = X11.open(.None) else { return .None }
+    let scr = X11.default_screen(d)
+    let w = X11.display_width(d, scr)
+    let h = X11.display_height(d, scr)
+    if w <= 0 || h <= 0 {
+        let _ = X11.close(d)
+        return .None
+    }
+    .Some(Screen { d, root: X11.root_window(d, scr), w: w.to_u64(), h: h.to_u64() })
+}
+
+/// Copies a 32-bit BGRX `XImage` into a BGRA bitmap and destroys the image.
+fn bitmap_from_ximage(img: XImageHandle, w: u64, h: u64) -> Option<Bitmap> needs { X11, std.Unsafe } {
+    let hdr = std.ffi.Ptr<XImageHdr>.from_raw(img.raw).read()
+    let stride = hdr.bytes_per_line.to_u64()
+    let ok = hdr.bits_per_pixel == 32 && hdr.byte_order == 0 && hdr.red_mask == 0x00ff_0000u64
+        && hdr.green_mask == 0x0000_ff00u64 && hdr.blue_mask == 0x0000_00ffu64
+    if !ok {
+        let _ = X11.destroy_image(img)
+        return .None
+    }
+    let src = std.ffi.Ptr<u8>.from_raw(hdr.data)
+    let out_px: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    // X leaves the high byte undefined, so force alpha to 255.
+    for y in 0..h {
+        let row = y * stride
+        for x in 0..w {
+            let at = row + x * 4u64
+            out_px.push(src.read_at(at))
+            out_px.push(src.read_at(at + 1u64))
+            out_px.push(src.read_at(at + 2u64))
+            out_px.push(255u8)
+        }
+    }
+    let _ = X11.destroy_image(img)
+    .Some(Bitmap { w, h, px: out_px })
+}
+
+/// Grabs a rectangle of the root window as a BGRA bitmap.
+pub fn capture_area(d: Display, root: u64, x: i64, y: i64, w: u64, h: u64) -> Option<Bitmap> needs { X11, std.Unsafe } {
+    if w <= 0 || h <= 0 { return .None }
+    let .Some(img) = X11.get_image(d, root, x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32(), std.u64.MAX, ZPIXMAP) else { return .None }
+    bitmap_from_ximage(img, w, h)
+}
+
+/// Grabs the entire root window.
+pub fn capture_root(d: Display, root: u64, w: u64, h: u64) -> Option<Bitmap> needs { X11, std.Unsafe } {
+    capture_area(d, root, 0, 0, w, h)
+}
+
+/// Converts a top-level X window to a clamped root rectangle (None if empty).
+pub fn top_to_rect(w: TopWindow, screen_w: u64, screen_h: u64) -> Option<Rect> {
+    let r = Rect.new(w.x.to_i64(), w.y.to_i64(), w.w.to_i64(), w.h.to_i64())
+    let clamped = r.intersect(Rect.new(0, 0, screen_w.to_i64(), screen_h.to_i64()))
+    if clamped.w < 12 || clamped.h < 12 { return .None }
+    .Some(clamped)
+}
+
+fn rect_area(r: Rect) -> u64 {
+    if r.w <= 0 || r.h <= 0 { return 0 }
+    r.w.to_u64() * r.h.to_u64()
+}
+
+/// Window rectangles reported by X include invisible client-side decoration
+/// margins (e.g. Chrome maximized on 1920x1080 reports 1952x1122 at -16,-10),
+/// which can bleed across a monitor seam into the adjacent monitor. When at
+/// least 95% of `clamped` lies on one monitor, snap the rect to that monitor's
+/// intersection so a maximized window captures exactly its monitor. Windows
+/// genuinely spanning monitors keep their full clamped rectangle.
+pub fn trimmed_window_rect(clamped: Rect, monitors: Vec<Rect>) -> Rect {
+    if clamped.is_empty() || monitors.len() == 0 { return clamped }
+    let clamped_area = rect_area(clamped)
+    if clamped_area == 0u64 { return clamped }
+    let best: Rect = Rect.new(0, 0, 0, 0)
+    let best_area: u64 = 0
+    for m in monitors {
+        let part = clamped.intersect(m)
+        let a = rect_area(part)
+        if a > best_area {
+            best_area = a
+            best = part
+        }
+    }
+    if best_area < clamped_area && best_area * 100u64 >= clamped_area * 95u64 {
+        return best
+    }
+    clamped
+}
+
+/// A mouse-drag selection that almost fits one monitor but spills slightly into
+/// a neighbour (for example by overshooting onto the next screen's top bar) is
+/// snapped to the fully covered portion of that monitor on release. Selections
+/// that genuinely span monitors, or sit well inside one, are left untouched.
+pub fn snap_selection_to_monitors(r: Rect, monitors: Vec<Rect>) -> Rect {
+    let area = rect_area(r)
+    if area == 0u64 { return r }
+    for m in monitors {
+        let part = r.intersect(m)
+        let pa = rect_area(part)
+        if pa > 0u64 && pa < area && pa * 100u64 >= area * 95u64 {
+            return part
+        }
+    }
+    r
+}
+
+/// Picks the topmost window containing (x, y), ignoring `exclude_id`.
+/// `wins` is ordered bottom-to-top as returned by Xlib's XQueryTree. The
+/// returned rectangle is trimmed to the window's monitor when decoration
+/// margins push it slightly across a seam (see [[trimmed_window_rect]]).
+pub fn pick_window(wins: Vec<TopWindow>, x: i64, y: i64, exclude_id: u64, screen_w: u64, screen_h: u64, monitors: Vec<Rect>) -> Option<Rect> {
+    let i: i64 = wins.len().to_i64() - 1
+    while i >= 0 {
+        let w = wins[i.to_u64()]
+        i -= 1
+        if w.id == exclude_id { continue }
+        let .Some(raw) = top_to_rect(w, screen_w, screen_h) else { continue }
+        let r = trimmed_window_rect(raw, monitors)
+        if r.w >= 2 && r.h >= 2 && r.contains(x, y) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Lists viewable top-level windows.
+pub fn list_windows(d: Display, root: u64) -> Vec<TopWindow> needs { X11, std.Unsafe } {
+    top_windows(d, root)
+}

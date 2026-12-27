@@ -1,0 +1,342 @@
+/// Software 2D canvas on top of Cairo image surfaces. A `Canvas` owns a BGRA
+/// pixel buffer (ARGB32) and a `cairo_t` drawing into it. All UI chrome,
+/// annotation rendering and previews go through this module.
+namespace screengrab
+
+pub const PI: f64 = 3.14159265358979323846
+pub const FONT_FAMILY: str = "Sans"
+/// Selected tool / primary button accent (blue).
+pub fn color_blue() -> Rgba { Rgba { r: 59, g: 130, b: 246, a: 255 } }
+pub fn color_white() -> Rgba { Rgba { r: 255, g: 255, b: 255, a: 255 } }
+pub fn color_black() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 255 } }
+pub fn color_ink() -> Rgba { Rgba { r: 22, g: 23, b: 28, a: 255 } }
+
+/// A drawable ARGB32 buffer plus its Cairo context.
+pub struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub buf: Vec<u8>
+    pub cr: Cairo
+    pub surf: Surface
+}
+
+pub fn Canvas.new(w: u32, h: u32) -> Canvas needs { Cr } {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let stride = (w * 4u32).to_i32()
+    let surf = Cr.image_surface_for_data(mut buf.slice_mut(0, n), FORMAT_ARGB32, w.to_i32(), h.to_i32(), stride)
+    let cr = Cr.create(surf)
+    Canvas { w, h, buf, cr, surf }
+}
+
+/// Flushes Cairo drawing and releases the Cairo handles. The pixel buffer is
+/// left untouched.
+pub fn Canvas.release(move c: Canvas) needs { Cr } {
+    Cr.surface_flush(c.surf)
+    Cr.destroy(c.cr)
+    Cr.surface_destroy(c.surf)
+}
+
+/// Finishes drawing and turns the canvas into an owned bitmap.
+pub fn Canvas.into_bitmap(move c: Canvas) -> Bitmap needs { Cr } {
+    Cr.surface_flush(c.surf)
+    Cr.destroy(c.cr)
+    Cr.surface_destroy(c.surf)
+    Bitmap { w: c.w.to_u64(), h: c.h.to_u64(), px: move c.buf }
+}
+
+pub fn Canvas.flush(c: Canvas) needs { Cr } {
+    Cr.surface_flush(c.surf)
+}
+
+fn set_color(c: Canvas, col: Rgba, alpha: f64) needs { Cr } {
+    let a = col.a.to_f64() / 255.0 * alpha
+    Cr.set_source_rgba(c.cr, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, a)
+}
+
+pub fn Canvas.clear(mut c: Canvas, col: Rgba, alpha: f64) needs { Cr } {
+    Cr.set_operator(c.cr, OP_OVER)
+    set_color(c, col, alpha)
+    Cr.paint(c.cr)
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, col: Rgba, alpha: f64) needs { Cr } {
+    Cr.new_path(c.cr)
+    Cr.rectangle(c.cr, x, y, w, h)
+    set_color(c, col, alpha)
+    Cr.fill(c.cr)
+}
+
+fn round_rect_path(c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64) needs { Cr } {
+    if w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let lim = if w < h { w } else { h }
+    let r = radius
+    if r > lim / 2.0 { r = lim / 2.0 }
+    if r < 0.0 { r = 0.0 }
+    Cr.new_path(c.cr)
+    if r <= 0.01 {
+        Cr.rectangle(c.cr, x, y, w, h)
+        return
+    }
+    Cr.move_to(c.cr, x + r, y)
+    Cr.line_to(c.cr, x + w - r, y)
+    Cr.arc(c.cr, x + w - r, y + r, r, -PI / 2.0, 0.0)
+    Cr.line_to(c.cr, x + w, y + h - r)
+    Cr.arc(c.cr, x + w - r, y + h - r, r, 0.0, PI / 2.0)
+    Cr.line_to(c.cr, x + r, y + h)
+    Cr.arc(c.cr, x + r, y + h - r, r, PI / 2.0, PI)
+    Cr.line_to(c.cr, x, y + r)
+    Cr.arc(c.cr, x + r, y + r, r, PI, PI * 1.5)
+    Cr.close_path(c.cr)
+}
+
+pub fn Canvas.fill_round_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, col: Rgba, alpha: f64) needs { Cr } {
+    round_rect_path(c, x, y, w, h, radius)
+    set_color(c, col, alpha)
+    Cr.fill(c.cr)
+}
+
+/// Fills a rounded rectangle with a vertical linear gradient (top -> bottom),
+/// multiplying each colour's alpha by the per-stop alpha factor.
+pub fn Canvas.fill_round_vgrad(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, top: Rgba, top_a: f64, bottom: Rgba, bottom_a: f64) needs { Cr } {
+    round_rect_path(c, x, y, w, h, radius)
+    let pat = Cr.pattern_create_linear(x, y, x, y + h)
+    Cr.pattern_add_color_stop_rgba(pat, 0.0, top.r.to_f64() / 255.0, top.g.to_f64() / 255.0, top.b.to_f64() / 255.0, top.a.to_f64() / 255.0 * top_a)
+    Cr.pattern_add_color_stop_rgba(pat, 1.0, bottom.r.to_f64() / 255.0, bottom.g.to_f64() / 255.0, bottom.b.to_f64() / 255.0, bottom.a.to_f64() / 255.0 * bottom_a)
+    Cr.set_source(c.cr, pat)
+    Cr.fill(c.cr)
+    Cr.pattern_destroy(pat)
+}
+
+/// Clips subsequent drawing to a rounded rectangle (call within save/restore).
+pub fn Canvas.clip_round_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64) needs { Cr } {
+    round_rect_path(c, x, y, w, h, radius)
+    Cr.clip(c.cr)
+}
+
+pub fn Canvas.stroke_round_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    round_rect_path(c, x, y, w, h, radius)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.stroke(c.cr)
+}
+
+pub fn Canvas.stroke_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    Cr.new_path(c.cr)
+    Cr.rectangle(c.cr, x, y, w, h)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.stroke(c.cr)
+}
+
+pub fn Canvas.line(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    Cr.new_path(c.cr)
+    Cr.move_to(c.cr, x1, y1)
+    Cr.line_to(c.cr, x2, y2)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.set_line_join(c.cr, JOIN_ROUND)
+    Cr.stroke(c.cr)
+}
+
+pub fn Canvas.circle(mut c: Canvas, cx: f64, cy: f64, r: f64, col: Rgba, alpha: f64) needs { Cr } {
+    if r <= 0.0 { return }
+    Cr.new_path(c.cr)
+    Cr.arc(c.cr, cx, cy, r, 0.0, PI * 2.0)
+    set_color(c, col, alpha)
+    Cr.fill(c.cr)
+}
+
+pub fn Canvas.ring(mut c: Canvas, cx: f64, cy: f64, r: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    if r <= 0.0 { return }
+    Cr.new_path(c.cr)
+    Cr.arc(c.cr, cx, cy, r, 0.0, PI * 2.0)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.stroke(c.cr)
+}
+
+pub fn Canvas.ellipse_stroke(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, width: f64, col: Rgba, alpha: f64) needs { Cr } {
+    if rx <= 0.05 || ry <= 0.05 { return }
+    Cr.save(c.cr)
+    Cr.translate(c.cr, cx, cy)
+    Cr.scale(c.cr, rx, ry)
+    Cr.new_path(c.cr)
+    Cr.arc(c.cr, 0.0, 0.0, 1.0, 0.0, PI * 2.0)
+    Cr.restore(c.cr)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.stroke(c.cr)
+}
+
+/// Straight or open arrow with a filled triangular head. If `double_ended`,
+/// heads are drawn at both ends.
+pub fn Canvas.arrow(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, col: Rgba, alpha: f64, double_ended: bool) needs { Cr } {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len = dx.hypot(dy)
+    if len < 0.5 { return }
+    let head = f64_max(width * 4.2, 15.0)
+    let head = if head > len * 0.85 { len * 0.85 } else { head }
+    let ux = dx / len
+    let uy = dy / len
+    let cap = width / 2.0
+    // Shaft stops at the base of the head.
+    let bx = x2 - ux * (head - cap * 0.8)
+    let by = y2 - uy * (head - cap * 0.8)
+    Cr.new_path(c.cr)
+    Cr.move_to(c.cr, x1, y1)
+    Cr.line_to(c.cr, bx, by)
+    set_color(c, col, alpha)
+    Cr.set_line_width(c.cr, width)
+    Cr.set_line_cap(c.cr, CAP_ROUND)
+    Cr.stroke(c.cr)
+    let hw = head * 0.52
+    Cr.new_path(c.cr)
+    Cr.move_to(c.cr, x2, y2)
+    Cr.line_to(c.cr, x2 - ux * head - uy * hw, y2 - uy * head + ux * hw)
+    Cr.line_to(c.cr, x2 - ux * head + uy * hw, y2 - uy * head - ux * hw)
+    Cr.close_path(c.cr)
+    set_color(c, col, alpha)
+    Cr.fill(c.cr)
+    if double_ended {
+        let tx = x1 + ux * (head - cap * 0.8)
+        let ty = y1 + uy * (head - cap * 0.8)
+        Cr.new_path(c.cr)
+        Cr.move_to(c.cr, x1, y1)
+        Cr.line_to(c.cr, tx, ty)
+        set_color(c, col, alpha)
+        Cr.set_line_width(c.cr, width)
+        Cr.stroke(c.cr)
+        Cr.new_path(c.cr)
+        Cr.move_to(c.cr, x1, y1)
+        Cr.line_to(c.cr, x1 + ux * head + uy * hw, y1 + uy * head - ux * hw)
+        Cr.line_to(c.cr, x1 + ux * head - uy * hw, y1 + uy * head + ux * hw)
+        Cr.close_path(c.cr)
+        set_color(c, col, alpha)
+        Cr.fill(c.cr)
+    }
+}
+
+fn cbytes(text: str) -> Vec<u8> {
+    let bs: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(bs.len() + 1u64)
+    for i in 0..bs.len() {
+        out.push(bs[i])
+    }
+    out.push(0u8)
+    out
+}
+
+fn select_font(c: Canvas, size: f64, bold: bool) needs { Cr } {
+    Cr.select_font_face(c.cr, std.ffi.cstr_static("Sans"), SLANT_NORMAL, if bold { WEIGHT_BOLD } else { WEIGHT_NORMAL })
+    Cr.set_font_size(c.cr, size)
+}
+
+/// Draws `text` with its baseline starting at (x, y).
+pub fn Canvas.text(mut c: Canvas, x: f64, y: f64, size: f64, text: str, col: Rgba, alpha: f64, bold: bool) needs { Cr } {
+    if text.len() == 0 { return }
+    select_font(c, size, bold)
+    let buf = cbytes(text)
+    Cr.move_to(c.cr, x, y)
+    set_color(c, col, alpha)
+    Cr.show_text(c.cr, buf.slice_mut(0, buf.len()))
+}
+
+/// Draws text with its baseline starting at (x, y) and a soft dark shadow.
+pub fn Canvas.text_shadow(mut c: Canvas, x: f64, y: f64, size: f64, text: str, col: Rgba, alpha: f64, bold: bool) needs { Cr } {
+    c.text(x + 1.2, y + 1.6, size, text, color_black(), 0.55 * alpha, bold)
+    c.text(x, y, size, text, col, alpha, bold)
+}
+
+pub fn Canvas.text_width(c: Canvas, size: f64, text: str, bold: bool) -> f64 needs { Cr } {
+    if text.len() == 0 { return 0.0 }
+    select_font(c, size, bold)
+    let buf = cbytes(text)
+    let ext = TextExtents {}
+    Cr.text_extents(c.cr, buf.slice_mut(0, buf.len()), mut ext)
+    ext.x_advance
+}
+
+/// Draws text centred horizontally on `cx` with its baseline at `y`.
+pub fn Canvas.text_centered(mut c: Canvas, cx: f64, y: f64, size: f64, text: str, col: Rgba, alpha: f64, bold: bool) needs { Cr } {
+    let w = c.text_width(size, text, bold)
+    c.text(cx - w / 2.0, y, size, text, col, alpha, bold)
+}
+
+/// Draws text so the visual middle of the glyphs sits on `cy` (approximate
+/// vertical centring that is good enough for 11-15px UI labels).
+pub fn Canvas.text_mid(mut c: Canvas, x: f64, cy: f64, size: f64, text: str, col: Rgba, alpha: f64, bold: bool) needs { Cr } {
+    c.text(x, cy + size * 0.36, size, text, col, alpha, bold)
+}
+
+pub fn Canvas.text_mid_centered(mut c: Canvas, cx: f64, cy: f64, size: f64, text: str, col: Rgba, alpha: f64, bold: bool) needs { Cr } {
+    let w = c.text_width(size, text, bold)
+    c.text(cx - w / 2.0, cy + size * 0.36, size, text, col, alpha, bold)
+}
+
+/// Paints a whole BGRA bitmap at (dx, dy).
+pub fn Canvas.draw_bitmap(mut c: Canvas, b: Bitmap, dx: f64, dy: f64, alpha: f64) needs { Cr } {
+    if b.w == 0 || b.h == 0 { return }
+    let surf = Cr.image_surface_for_data_ro(b.px.view_of(), FORMAT_ARGB32, b.w.to_i32(), b.h.to_i32(), (b.w * 4u64).to_i32())
+    Cr.save(c.cr)
+    Cr.set_source_surface(c.cr, surf, dx, dy)
+    if alpha >= 0.999 {
+        Cr.paint(c.cr)
+    } else {
+        Cr.paint_with_alpha(c.cr, alpha)
+    }
+    Cr.restore(c.cr)
+    Cr.surface_destroy(surf)
+}
+
+/// Paints the `src` sub-rectangle of `b` at (dx, dy) without scaling.
+pub fn Canvas.draw_bitmap_region(mut c: Canvas, b: Bitmap, src: Rect, dx: f64, dy: f64, alpha: f64) needs { Cr } {
+    if b.w == 0 || b.h == 0 || src.w <= 0 || src.h <= 0 { return }
+    let surf = Cr.image_surface_for_data_ro(b.px.view_of(), FORMAT_ARGB32, b.w.to_i32(), b.h.to_i32(), (b.w * 4u64).to_i32())
+    Cr.save(c.cr)
+    Cr.new_path(c.cr)
+    Cr.rectangle(c.cr, dx, dy, src.w.to_f64(), src.h.to_f64())
+    Cr.clip(c.cr)
+    Cr.set_source_surface(c.cr, surf, dx - src.x.to_f64(), dy - src.y.to_f64())
+    if alpha >= 0.999 {
+        Cr.paint(c.cr)
+    } else {
+        Cr.paint_with_alpha(c.cr, alpha)
+    }
+    Cr.restore(c.cr)
+    Cr.surface_destroy(surf)
+}
+
+/// Magnifies the source rectangle `src` of `b` by `zoom` and paints it at
+/// (dx, dy) with nearest-neighbour sampling (used by the loupe).
+pub fn Canvas.draw_zoomed(mut c: Canvas, b: Bitmap, src: Rect, dx: f64, dy: f64, zoom: f64) needs { Cr } {
+    if b.w == 0 || b.h == 0 || src.w <= 0 || src.h <= 0 { return }
+    let surf = Cr.image_surface_for_data_ro(b.px.view_of(), FORMAT_ARGB32, b.w.to_i32(), b.h.to_i32(), (b.w * 4u64).to_i32())
+    let pat = Cr.pattern_create_for_surface(surf)
+    Cr.pattern_set_filter(pat, FILTER_NEAREST)
+    Cr.pattern_set_extend(pat, EXTEND_NONE)
+    Cr.save(c.cr)
+    Cr.translate(c.cr, dx, dy)
+    Cr.scale(c.cr, zoom, zoom)
+    Cr.translate(c.cr, -src.x.to_f64(), -src.y.to_f64())
+    Cr.set_source(c.cr, pat)
+    Cr.paint(c.cr)
+    Cr.restore(c.cr)
+    Cr.pattern_destroy(pat)
+    Cr.surface_destroy(surf)
+}
+
+/// Clips subsequent drawing on `c` to `x, y, w, h` (call within save/restore).
+pub fn Canvas.clip_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) needs { Cr } {
+    Cr.new_path(c.cr)
+    Cr.rectangle(c.cr, x, y, w, h)
+    Cr.clip(c.cr)
+}
+
+pub fn Canvas.save(mut c: Canvas) needs { Cr } { Cr.save(c.cr) }
+pub fn Canvas.restore(mut c: Canvas) needs { Cr } { Cr.restore(c.cr) }
+pub fn Canvas.translate(mut c: Canvas, x: f64, y: f64) needs { Cr } { Cr.translate(c.cr, x, y) }

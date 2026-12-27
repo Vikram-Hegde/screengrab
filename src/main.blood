@@ -1,0 +1,318 @@
+/// ScreenGrab entry point: command dispatch and the capture pipeline.
+namespace screengrab
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, X11, Cr, std.Unsafe } {
+        run_main()
+    }
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(s) ?? {}
+}
+
+fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Status line: follows PNG bytes to stderr when the PNG is on stdout.
+fn note(quiet_stdout: bool, s: str) needs { std.sys.Stdio } {
+    if quiet_stdout { err(s) } else { out(s) }
+}
+
+fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, X11, Cr, std.Unsafe } {
+    let opts = parse_args(std.os.args())
+    if opts.error.len() > 0 {
+        err("screengrab: ${opts.error}")
+        err("Try `screengrab --help` for usage.")
+        return 2u8
+    }
+    match opts.cmd {
+        .Help => {
+            out(usage_text())
+            0u8
+        },
+        .Version => {
+            out("${version_text()}\n")
+            0u8
+        },
+        .History => cmd_history(opts),
+        .Pin => cmd_pin(opts),
+        .Record => cmd_record(opts),
+        _ => cmd_capture(opts),
+    }
+}
+
+fn close_screen(screen: Screen) needs { X11 } {
+    let _ = X11.close(screen.d)
+}
+
+fn display_failed() -> u8 needs { std.sys.Stdio } {
+    err("screengrab: cannot open the X display.")
+    err("ScreenGrab needs an X11 display (an X11 session, or XWayland). Check $$DISPLAY.")
+    1u8
+}
+
+// ---------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------
+
+fn cmd_history(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let lines = history_lines(opts.history_n)
+    if lines.len() == 0 {
+        out("No captures saved yet.\n")
+        return 0u8
+    }
+    for line in lines {
+        out("$line\n")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// pin
+// ---------------------------------------------------------------------------
+
+fn cmd_pin(opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(screen) = open_screen() else { return display_failed() }
+    let path = if opts.file.len() > 0 {
+        opts.file.clone()
+    } else {
+        match last_saved() {
+            .Some(p) => p,
+            .None => {
+                err("screengrab: usage: screengrab pin FILE (no saved capture to reuse)")
+                close_screen(screen)
+                return 2u8
+            },
+        }
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            err("screengrab: cannot read $path")
+            close_screen(screen)
+            return 1u8
+        },
+    }
+    let img = try { Bitmap.decode(bytes)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            err("screengrab: $path is not an image ScreenGrab can decode")
+            close_screen(screen)
+            return 1u8
+        },
+    }
+    // Centre the pin on the monitor under the pointer (not across a monitor seam).
+    let mons = monitors(screen.d, screen.w.to_i64(), screen.h.to_i64())
+    let (ptr_x, ptr_y) = pointer_xy(screen.d, screen.root)
+    let ui = monitor_at(mons, ptr_x, ptr_y)
+    let x = i64_max(ui.x + (ui.w - img.w.to_i64()) / 2, ui.x + 16)
+    let y = i64_max(ui.y + (ui.h - img.h.to_i64()) / 2, ui.y + 16)
+    let rc = run_one_pin(screen, move PinItem { image: img, x: x.to_i32(), y: y.to_i32() })
+    close_screen(screen)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// record
+// ---------------------------------------------------------------------------
+
+fn cmd_record(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Unsafe } {
+    let .Some(screen) = open_screen() else { return display_failed() }
+    let full = Rect.new(0, 0, screen.w.to_i64(), screen.h.to_i64())
+    let area: Rect = match opts.area {
+        .Some(r) => r.intersect(full),
+        .None => {
+            let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+                err("screengrab: screen capture failed")
+                close_screen(screen)
+                return 1u8
+            }
+            let hint_area = "Drag to select an area to record · Esc: cancel"
+            let hint_window = "Click a window to record · Tab: area mode · Esc: cancel"
+            let .Some(sel) = select_region(screen, move shot, .Area, hint_area, hint_window) else {
+                close_screen(screen)
+                return 0u8
+            }
+            sel.area
+        },
+    }
+    if area.is_empty() {
+        err("screengrab: empty recording region")
+        close_screen(screen)
+        return 2u8
+    }
+    if opts.delay > 0 {
+        if !countdown(screen, opts.delay) {
+            close_screen(screen)
+            return 130u8
+        }
+    }
+    let rc = record_region(screen, area, opts.save, opts.fps, opts.duration, opts.gif, !opts.no_notify)
+    close_screen(screen)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// capture pipeline
+// ---------------------------------------------------------------------------
+
+fn cmd_capture(opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Unsafe } {
+    let .Some(screen) = open_screen() else { return display_failed() }
+    let full = Rect.new(0, 0, screen.w.to_i64(), screen.h.to_i64())
+    let rc = capture_flow(screen, full, opts)
+    close_screen(screen)
+    rc
+}
+
+fn capture_flow(screen: Screen, full: Rect, opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Unsafe } {
+    if opts.cmd is .Full {
+        if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
+        let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+            err("screengrab: screen capture failed")
+            return 1u8
+        }
+        return finish_capture(screen, move shot, full, opts)
+    }
+    if opts.cmd is .Last {
+        let .Some(prev) = load_last_region() else {
+            err("screengrab: no previous region yet — select an area once first")
+            return 2u8
+        }
+        let area = prev.intersect(full)
+        if area.is_empty() {
+            err("screengrab: the previous region is outside the current screen")
+            return 2u8
+        }
+        if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
+        let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+            err("screengrab: screen capture failed")
+            return 1u8
+        }
+        return finish_capture(screen, move shot, area, opts)
+    }
+    // Area / Window with an explicit --region skips the selection overlay.
+    match opts.area {
+        .Some(r) => {
+            let area = r.intersect(full)
+            if area.is_empty() {
+                err("screengrab: --region is outside the screen (${screen.w} × ${screen.h})")
+                return 2u8
+            }
+            if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
+            let .Some(shot) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+                err("screengrab: screen capture failed")
+                return 1u8
+            }
+            finish_capture(screen, move shot, area, opts)
+        },
+        .None => {
+            if opts.delay > 0 && !countdown(screen, opts.delay) { return 130u8 }
+            let .Some(shot0) = capture_root(screen.d, screen.root, screen.w, screen.h) else {
+                err("screengrab: screen capture failed")
+                return 1u8
+            }
+            let mode: SelectMode = if opts.cmd is .Window { .Window } else { .Area }
+            let hint_area = "Drag to select an area · Click a window · Tab: window mode · F: full screen · Esc: cancel"
+            let hint_window = "Click a window to capture · Tab: area mode · F: full screen · Esc: cancel"
+            let .Some(outcome) = select_region(screen, move shot0, mode, hint_area, hint_window) else { return 0u8 }
+            let _ = save_last_region(outcome.area)
+            let area = outcome.area
+            finish_capture(screen, move outcome.shot, area, opts)
+        },
+    }
+}
+
+fn finish_capture(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -> u8 needs { X11, Cr, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if opts.no_edit {
+        return direct_output(screen, move shot, area, opts)
+    }
+    let cfg = OutputConfig {
+        save_path: opts.save.clone(),
+        save_dir: default_save_dir(),
+        file_name: default_file_name(),
+    }
+    match run_editor(screen, move shot, area, move cfg) {
+        EditorResult.Cancelled => 0u8,
+        EditorResult.Copied { w, h } => {
+            out("Copied to clipboard (${w} × ${h})\n")
+            if !opts.no_notify {
+                notify_or_toast(screen, .Some(area), true, "Copied to clipboard", "${w} × ${h} px")
+            }
+            0u8
+        },
+        EditorResult.Saved { path, w, h } => {
+            let _ = w
+            let _ = h
+            out("Saved $path\n")
+            if !opts.no_notify {
+                notify_or_toast(screen, .Some(area), true, "Screenshot saved", path)
+            }
+            0u8
+        },
+        EditorResult.Pinned { image, x, y } => run_one_pin(screen, move PinItem { image, x, y }),
+    }
+}
+
+fn direct_output(screen: Screen, move shot: Bitmap, area: Rect, opts: Options) -> u8 needs { X11, Cr, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = shot.crop(area)
+    let w = base.w
+    let h = base.h
+    let do_pin = opts.pin
+    let do_copy = opts.copy
+    // --stdout implies: encode and stream PNG even when no other output flag is set.
+    let do_save = opts.save.len() > 0 || (!do_pin && !do_copy && !opts.stdout_png)
+    let stream = opts.stdout_png
+    let rc: u8 = 0u8
+    let png: Vec<u8> = []
+    let saved_path = ""
+    let copied = false
+    if do_copy || do_save || stream {
+        png = try { base.duplicate().encode_png()? } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                err("screengrab: could not encode the capture")
+                return 1u8
+            },
+        }
+        if stream {
+            let _ = std.sys.Stdio.write_out(png) ?? {}
+        }
+        if do_save {
+            let path = if opts.save.len() > 0 {
+                opts.save.clone()
+            } else {
+                unique_path(state_path_join(default_save_dir(), default_file_name()))
+            }
+            let saved = try { save_png(path, png, w, h)? } catch {
+                std.sys.IoError { .. } => {
+                    err("screengrab: save failed — check folder permissions: $path")
+                    return 1u8
+                },
+            }
+            note(stream, "Saved $saved\n")
+            saved_path = saved.clone()
+        }
+        if do_copy {
+            if copy_png(png) {
+                note(stream, "Copied to clipboard (${w} × ${h})\n")
+                copied = true
+            } else {
+                err("screengrab: copy failed — is xclip installed and DISPLAY set?")
+                rc = 1u8
+            }
+        }
+    }
+    if !stream && !opts.no_notify {
+        if copied && saved_path.len() > 0 {
+            notify_or_toast(screen, .Some(area), true, "Saved & copied", saved_path)
+        } else if saved_path.len() > 0 {
+            notify_or_toast(screen, .Some(area), true, "Screenshot saved", saved_path)
+        } else if copied {
+            notify_or_toast(screen, .Some(area), true, "Copied to clipboard", "${w} × ${h} px")
+        }
+    }
+    if do_pin {
+        let pin_rc = run_one_pin(screen, move PinItem { image: base.duplicate(), x: area.x.to_i32(), y: area.y.to_i32() })
+        if pin_rc != 0u8 { rc = pin_rc }
+    }
+    rc
+}
