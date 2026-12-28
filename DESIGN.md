@@ -21,7 +21,8 @@ The overlay, toolbar and editor are a dark graphite darkroom around the captured
   `#ff453a`, danger red `#b3261e`, success green `#30d158`.
 - **Accent budget:** solid `#2563eb` only on the active tool tile, the active size preset and
   the Copy button. No halos or glow rings around controls. Selection chrome uses outline blue.
-  Capture red appears only on the app icon dot and error states; green only on the success badge.
+  Capture red appears on recording accents and error states; green only on the success badge. The
+  app icon is purely two-tone ink and warm paper, with no red.
 - **Elevation:** the toolbar is the only floating surface and carries one shadow. Help cards
   and badges use solid ink plus a single hairline border.
 - **Radii:** panel 18, tool tiles and action buttons 10, wells 12, size presets 9, keycaps 5,
@@ -34,7 +35,9 @@ The overlay, toolbar and editor are a dark graphite darkroom around the captured
   ArrowUUpRight, Copy, DownloadSimple, PushPin, Check, X. No icon is decorative.
 - **Demo scene icons:** the same Phosphor set in the in-universe Field Notes desktop, using
   BookOpen for the masthead, Quotes on the pull quote, Palette on the palette card and
-  CheckSquare on the checklist. The app icon uses Selection on a graphite tile.
+  CheckSquare on the checklist. The app icon is an ink-and-paper S-fold: one continuous
+  warm-paper stroke folding two stacked capture frames into an S on a deep ink tile, with open
+  corners reading as crop hooks.
 
 ## 2. Demo scene: warm print studio
 
@@ -61,8 +64,8 @@ and annotations read clearly against it.
 
 ## Asset provenance
 
-- `packaging/screengrab.svg`: Phosphor `selection` glyph on a graphite-to-navy tile with a
-  capture-red dot. Generated from `assets/phosphor/selection.svg`.
+- `packaging/screengrab.svg`: ScreenGrab ink-and-paper app icon, one continuous warm-paper
+  `#f4f1ea` stroke folding two stacked capture frames into an S on an ink `#111318` tile.
 - `src/icon_data.blood`: generated from `assets/phosphor/*.svg` by
   `scripts/gen_phosphor_icons.py`.
 - `docs/demo-scene.html`: authored in this repository, rendered at 1440x900 with headless

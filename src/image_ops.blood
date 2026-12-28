@@ -102,7 +102,7 @@ pub fn geometry_text(r: Rect) -> str {
     "${r.w}x${r.h}+${r.x}+${r.y}"
 }
 
-/// ScreenGrab capture red (app icon dot, recording accents).
+/// ScreenGrab capture red (recording accents, pin chrome, annotation defaults).
 pub fn color_accent() -> Rgba { Rgba { r: 255, g: 69, b: 58, a: 255 } }
 
 /// Filled accent blue for active tiles and the primary Copy button.
