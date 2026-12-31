@@ -1,5 +1,7 @@
 # ScreenGrab
 
+[![BloodPkg](https://bloodpkg.org/badge/vikram-hegde/screengrab.svg)](https://bloodpkg.org/pkg/vikram-hegde/screengrab/)
+
 ScreenGrab takes screenshots on Linux, lets you mark them up in place, and can record a region
 to video or GIF. It is written in [Blood](https://blood-lang.org) and builds as one native
 binary that uses Xlib and Cairo directly.
